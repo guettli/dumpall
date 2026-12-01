@@ -90,6 +90,25 @@ grep -q "password: s3cret" "$work/raw/dumpall-e2e/Secret/e2e-secret.yaml" || fai
 [ "$(stat -c %a "$work/raw/dumpall-e2e/Secret/e2e-secret.yaml")" = 600 ] || fail "secret dump file not 0600"
 [ "$(stat -c %a "$work/raw")" = 700 ] || fail "secret dump dir not 0700"
 
+echo "--- --sops-age-recipient encrypts Secrets, unchanged ones keep their file"
+age_keygen() { go run filippo.io/age/cmd/age-keygen@v1.3.1 "$@"; }
+age_keygen -o "$work/age.key" 2>/dev/null
+recipient=$(age_keygen -y "$work/age.key")
+enc_secret=dumpall-e2e/Secret/e2e-secret.yaml
+dumpall -o "$work/enc" --dump-secrets --sops-age-recipient "$recipient"
+grep -q 'ENC\[AES256_GCM' "$work/enc/$enc_secret" || fail "secret not encrypted"
+! grep -q s3cret "$work/enc/$enc_secret" || fail "plaintext secret value in the encrypted dump"
+grep -q "name: e2e-secret" "$work/enc/$enc_secret" || fail "metadata of the encrypted secret not readable"
+cp "$work/enc/$enc_secret" "$work/enc-first.yaml"
+dumpall -o "$work/enc" --clean-out-dir --dump-secrets --sops-age-recipient "$recipient"
+cmp -s "$work/enc-first.yaml" "$work/enc/$enc_secret" || fail "unchanged secret was encrypted again"
+SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" diff -s --kind Secret -n dumpall-e2e "$work/enc" >"$work/encdiff.log" 2>&1 \
+	|| { cat "$work/encdiff.log"; fail "diff -s against the encrypted dump found differences"; }
+kubectl patch secret e2e-secret -n dumpall-e2e -p '{"stringData":{"password":"changed"}}' >/dev/null
+dumpall -o "$work/enc" --clean-out-dir --dump-secrets --sops-age-recipient "$recipient"
+! cmp -s "$work/enc-first.yaml" "$work/enc/$enc_secret" || fail "changed secret kept its old encrypted file"
+kubectl patch secret e2e-secret -n dumpall-e2e -p '{"stringData":{"password":"s3cret"}}' >/dev/null
+
 echo "--- --dump-secrets --secrets-as-stringdata=false"
 dumpall -o "$work/raw-b64" --dump-secrets --secrets-as-stringdata=false
 grep -q "password: $secret_b64" "$work/raw-b64/dumpall-e2e/Secret/e2e-secret.yaml" || fail "base64 secret value missing"
