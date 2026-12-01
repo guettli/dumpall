@@ -213,6 +213,12 @@ use kubenorm directly.`,
 				fmt.Fprintln(deprecationOut, "Warning: --remove-out-dir (-r) is deprecated and will be removed. Use --clean-out-dir.")
 			}
 
+			// `--sops-age-recipient "$UNSET"` must not silently write plaintext.
+			if cmd.Flags().Changed("sops-age-recipient") &&
+				(len(opts.sopsRecipients) == 0 || slices.ContainsFunc(opts.sopsRecipients, func(r string) bool { return strings.TrimSpace(r) == "" })) {
+				return errors.New("--sops-age-recipient: empty recipient")
+			}
+
 			if len(opts.sopsRecipients) > 0 {
 				if !opts.dumpSecrets {
 					return errors.New("--sops-age-recipient requires --dump-secrets (-s)")
@@ -1502,7 +1508,7 @@ func writeYAML(filePath string, obj map[string]any, opts *options) error {
 		}
 
 		rel, err := filepath.Rel(opts.outputDir, filePath)
-		if err == nil {
+		if err == nil && opts.readYamlFrom == "" {
 			data = reuseEncryptedSecret(opts.previousSecrets[rel], data, versionHeader)
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/guettli/minisops"
 )
@@ -49,25 +50,32 @@ func secretVersionHeader(obj map[string]any) string {
 }
 
 var (
+	// A top-level "sops:" key alone could be a field of a custom resource,
+	// so the encrypted MAC is required, too.
 	sopsTopLevelKey = regexp.MustCompile(`(?m)^sops:\s*$`)
+	sopsMAC         = regexp.MustCompile(`(?m)^\s+mac: ENC\[AES256_GCM,`)
 
-	// What differs on every encryption, even for the same input.
-	sopsRandomParts = []*regexp.Regexp{
-		regexp.MustCompile(`ENC\[AES256_GCM,data:[^,]*,iv:[^,]*,tag:[^,]*,type:(\w+)\]`),
-		regexp.MustCompile(`(?s)-----BEGIN AGE ENCRYPTED FILE-----.*?-----END AGE ENCRYPTED FILE-----`),
-		regexp.MustCompile(`lastmodified: "?[^"\n]*"?`),
+	// What differs on every encryption, even for the same input, and the
+	// replacement that keeps what does not (the type of a value).
+	sopsRandomParts = []struct {
+		re   *regexp.Regexp
+		with string
+	}{
+		{regexp.MustCompile(`ENC\[AES256_GCM,data:[^,\]]*,iv:[^,\]]*,tag:[^,\]]*,type:(\w+)\]`), "ENC[type:$1]"},
+		{regexp.MustCompile(`(?s)-----BEGIN AGE ENCRYPTED FILE-----.*?-----END AGE ENCRYPTED FILE-----`), "AGE"},
+		{regexp.MustCompile(`(?m)^(\s+)lastmodified: "[^"\n]*"$`), "${1}lastmodified: X"},
 		// The dumpall version: a new release must not re-encrypt everything.
-		regexp.MustCompile(`(?m)^# https://github.com/guettli/dumpall version: .*$`),
+		{regexp.MustCompile(`(?m)^# https://github.com/guettli/dumpall version: .*$`), "# dumpall version: X"},
 	}
 )
 
 func isSopsEncrypted(b []byte) bool {
-	return sopsTopLevelKey.Match(b)
+	return sopsTopLevelKey.Match(b) && sopsMAC.Match(b)
 }
 
 func maskSopsRandom(b []byte) []byte {
-	for _, re := range sopsRandomParts {
-		b = re.ReplaceAll(b, []byte("X"))
+	for _, part := range sopsRandomParts {
+		b = part.re.ReplaceAll(b, []byte(part.with))
 	}
 
 	return b
@@ -77,7 +85,9 @@ func maskSopsRandom(b []byte) []byte {
 // same Secret: equal header (uid and resourceVersion) and equal plaintext
 // parts (metadata, recipients, which values exist and their types). SOPS
 // output is random, so without this every dump would change every Secret
-// file in git.
+// file in git. Only for objects read from the api-server: there the
+// resourceVersion changes with every update. In files (--read-yaml-from)
+// values can change while uid and resourceVersion stay.
 func reuseEncryptedSecret(old, enc []byte, versionHeader string) []byte {
 	if old == nil || versionHeader == "" || !bytes.Contains(old, []byte("# "+versionHeader+"\n")) {
 		return enc
@@ -134,6 +144,18 @@ func readPreviousSecrets(dir string) (map[string][]byte, error) {
 	return previous, nil
 }
 
+// redactDecryptError: the sops code quotes a value that is not valid
+// ciphertext ("Input string hunter2 does not match sops' data format"),
+// for example a plaintext value added to an encrypted file by hand.
+func redactDecryptError(err error) string {
+	msg := err.Error()
+	if strings.Contains(msg, "Input string") || strings.Contains(msg, "Could not decrypt value") {
+		return "a value is not valid SOPS ciphertext (added or edited by hand?)"
+	}
+
+	return msg
+}
+
 // sopsTopLevelBlock is the "sops:" metadata block, which sops writes last.
 var sopsTopLevelBlock = regexp.MustCompile(`(?m)^sops:\s*\n(?:[ \t].*(?:\n|$)|\s*\n)*`)
 
@@ -148,12 +170,8 @@ func decryptSopsFiles(path string, dumpSecrets bool) (string, func(), error) {
 
 	var encrypted []string
 
-	err := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return err
-		}
-
-		b, err := os.ReadFile(p) //nolint:gosec // the user's own dump; symlinks are skipped above
+	err := walkDumpFiles(path, func(p string) error {
+		b, err := os.ReadFile(p)
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", p, err)
 		}
@@ -189,11 +207,7 @@ func decryptSopsFiles(path string, dumpSecrets bool) (string, func(), error) {
 		root = filepath.Dir(path)
 	}
 
-	err = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return err
-		}
-
+	err = walkDumpFiles(path, func(p string) error {
 		return copyDecrypted(root, p, tmp, dumpSecrets)
 	})
 	if err != nil {
@@ -212,7 +226,42 @@ func decryptSopsFiles(path string, dumpSecrets bool) (string, func(), error) {
 	return filepath.Join(tmp, rel), remove, nil
 }
 
+// walkDumpFiles calls fn for every file below path, like kubenorm reads a
+// directory: hidden directories (.git) are skipped, symlinks to files are
+// followed.
+func walkDumpFiles(path string, fn func(string) error) error {
+	return filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error { //nolint:wrapcheck // wrapped by the callers
+		if err != nil {
+			return err
+		}
+
+		if d.IsDir() {
+			if p != path && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+
+			return nil
+		}
+
+		info, err := os.Stat(p)
+		if err != nil || !info.Mode().IsRegular() {
+			return nil //nolint:nilerr // broken symlinks are skipped, like the dump readers do
+		}
+
+		return fn(p)
+	})
+}
+
 func copyDecrypted(root, src, tmp string, dumpSecrets bool) error {
+	// Ctrl-C removes the temp dir: hold the gate, so a removed dir is not
+	// created again with a decrypted file in it.
+	err := beginWrite()
+	if err != nil {
+		return err
+	}
+
+	defer writeGate.RUnlock()
+
 	b, err := os.ReadFile(src)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", src, err)
@@ -222,7 +271,7 @@ func copyDecrypted(root, src, tmp string, dumpSecrets bool) error {
 		if dumpSecrets {
 			b, err = minisops.DecryptYAML(b)
 			if err != nil {
-				return fmt.Errorf("sops decrypt %s (age identities are read like the sops CLI does, e.g. SOPS_AGE_KEY_FILE): %w", src, err)
+				return fmt.Errorf("sops decrypt %s (age identities are read like the sops CLI does, e.g. SOPS_AGE_KEY_FILE): %s", src, redactDecryptError(err))
 			}
 		} else {
 			b = sopsTopLevelBlock.ReplaceAll(b, nil)

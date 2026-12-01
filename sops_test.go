@@ -234,3 +234,83 @@ func TestRootCmd_SopsRequiresDumpSecrets(t *testing.T) {
 		t.Fatalf("want error, got %v", err)
 	}
 }
+
+func TestRootCmd_SopsEmptyRecipient(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []string{"", " ", "age1lzd99uklcjnc0e7d860axevet2cz99ce9pq6tzuzd05l5nr28ams36nvun,"} {
+		cmd := buildRootCmd()
+		cmd.SetArgs([]string{"-s", "--sops-age-recipient", value, "-o", filepath.Join(t.TempDir(), "out")})
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "empty recipient") {
+			t.Errorf("%q: want empty recipient error, got %v", value, err)
+		}
+	}
+}
+
+// TestSopsReuse_NotForFiles: in files (--read-yaml-from) values can change
+// while uid and resourceVersion stay, so there is no reuse.
+func TestSopsReuse_NotForFiles(t *testing.T) {
+	t.Parallel()
+
+	id := sopsTestIdentity(t)
+	recipients := []string{id.Recipient().String()}
+
+	first := t.TempDir()
+	enc1 := writeSecretFile(t, first, secretWithVersion("v1", "42"), &options{quiet: true, dumpSecrets: true, sopsRecipients: recipients})
+
+	previous, err := readPreviousSecrets(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enc2 := writeSecretFile(t, t.TempDir(), secretWithVersion("v2-edited", "42"),
+		&options{quiet: true, dumpSecrets: true, sopsRecipients: recipients, previousSecrets: previous, readYamlFrom: "manifests"})
+	if bytes.Equal(enc1, enc2) {
+		t.Fatal("--read-yaml-from must not reuse encrypted files")
+	}
+}
+
+func TestIsSopsEncrypted_CustomResourceWithSopsField(t *testing.T) {
+	t.Parallel()
+
+	cr := []byte("apiVersion: example.com/v1\nkind: Thing\nmetadata:\n  name: x\nsops:\n  enabled: true\n")
+	if isSopsEncrypted(cr) {
+		t.Fatal("a top-level sops field without encrypted MAC is not a SOPS file")
+	}
+}
+
+// TestRunDiff_DecryptErrorHidesValues: a plaintext value added to an
+// encrypted file by hand must not show up in the error.
+func TestRunDiff_DecryptErrorHidesValues(t *testing.T) {
+	id := sopsTestIdentity(t)
+	t.Setenv("SOPS_AGE_KEY", id.String())
+
+	plainDir := t.TempDir()
+	writeSecretFile(t, plainDir, secretWithVersion("s3cret", "42"), &options{quiet: true, dumpSecrets: true})
+
+	encDir := t.TempDir()
+	enc := writeSecretFile(t, encDir, secretWithVersion("s3cret", "42"), &options{quiet: true, dumpSecrets: true, sopsRecipients: []string{id.Recipient().String()}})
+
+	edited := bytes.Replace(enc, []byte("data:\n"), []byte("data:\n  added: hunter2-plaintext\n"), 1)
+	if bytes.Equal(edited, enc) {
+		t.Fatalf("no data key in:\n%s", enc)
+	}
+
+	err := os.WriteFile(filepath.Join(encDir, "default", kindSecret, "my-secret.yaml"), edited, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = runDiff([]string{"--read-yaml-from", plainDir, encDir, "--dump-secrets"})
+	if err == nil {
+		t.Fatal("want decrypt error")
+	}
+
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("error leaks the value: %v", err)
+	}
+}
