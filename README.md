@@ -71,7 +71,17 @@ values base64-encoded in `data`, like `kubectl get -o yaml`.
 
 Dumps made with `--dump-secrets` contain plaintext secrets (base64 is an
 encoding, not protection). Don't commit them unencrypted; use SOPS, Sealed
-Secrets or External Secrets for secrets in Git.
+Secrets or External Secrets for secrets in Git. To reduce accidental leaks,
+with `--dump-secrets` dumpall:
+
+- creates files with mode 0600 and directories with mode 0700, so only you can read them.
+- removes the `kubectl.kubernetes.io/last-applied-configuration` annotation
+  of Secrets: `kubectl apply` stores the whole manifest there, values included.
+- warns if the output directory is inside a git worktree.
+
+`dumpall diff --dump-secrets` prints changed secret values in the diff (it
+warns about that), so don't use it where the output gets logged. Its
+temporary directories are removed on Ctrl-C, too.
 
 To dump only specific namespaces, use `--namespaces` (or `-n`) with a comma-separated list, for example `--namespaces kube-system,default`.
 
