@@ -59,12 +59,38 @@ func stripLastApplied(obj map[string]any) {
 }
 
 // Temp dirs may contain plaintext secrets (diff -s). Deferred RemoveAll does
-// not run on Ctrl-C, so the dirs are registered and removed by the signal
-// handler, too.
+// not run on Ctrl-C, so the dirs are registered and removed by a signal
+// handler, too. The handler is only active while temp dirs exist.
 var tempDirs = struct {
-	mu   sync.Mutex
-	dirs map[string]struct{}
+	mu      sync.Mutex
+	dirs    map[string]struct{}
+	signals chan os.Signal
 }{dirs: map[string]struct{}{}}
+
+// writeGate keeps the signal handler from removing a temp dir while a worker
+// writes into it: MkdirAll in the worker would create it again. Writers hold
+// the read lock, the handler takes the write lock and sets shuttingDown, so
+// later writes fail instead of re-creating removed dirs.
+var (
+	writeGate    sync.RWMutex
+	shuttingDown bool
+)
+
+var errShuttingDown = errors.New("interrupted")
+
+// beginWrite must be called before creating files or dirs of a dump. If it
+// returns nil, the caller must call writeGate.RUnlock when done.
+func beginWrite() error {
+	writeGate.RLock()
+
+	if shuttingDown {
+		writeGate.RUnlock()
+
+		return errShuttingDown
+	}
+
+	return nil
+}
 
 // makeTempDir creates a temp dir (0700) and returns a function that removes it.
 func makeTempDir(pattern string) (string, func(), error) {
@@ -75,11 +101,24 @@ func makeTempDir(pattern string) (string, func(), error) {
 
 	tempDirs.mu.Lock()
 	tempDirs.dirs[dir] = struct{}{}
+
+	if tempDirs.signals == nil {
+		tempDirs.signals = make(chan os.Signal, 1)
+		signal.Notify(tempDirs.signals, os.Interrupt, syscall.SIGTERM)
+
+		go handleSignal(tempDirs.signals)
+	}
 	tempDirs.mu.Unlock()
 
 	remove := func() {
 		tempDirs.mu.Lock()
 		delete(tempDirs.dirs, dir)
+
+		if len(tempDirs.dirs) == 0 && tempDirs.signals != nil {
+			signal.Stop(tempDirs.signals)
+			close(tempDirs.signals)
+			tempDirs.signals = nil
+		}
 		tempDirs.mu.Unlock()
 
 		_ = os.RemoveAll(dir)
@@ -98,24 +137,33 @@ func removeAllTempDirs() {
 	}
 }
 
-// cleanupTempDirsOnSignal removes registered temp dirs on SIGINT/SIGTERM and
-// exits like the default handler would (128+signal).
-func cleanupTempDirsOnSignal() {
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+// handleSignal removes the temp dirs, then dies from the signal like the
+// default handler would. Exiting with 130 instead would make a shell loop
+// around dumpall continue after Ctrl-C.
+func handleSignal(signals chan os.Signal) {
+	sig, ok := <-signals
+	if !ok {
+		return
+	}
 
-	go func() {
-		sig := <-ch
+	writeGate.Lock()
+	shuttingDown = true
 
-		removeAllTempDirs()
+	removeAllTempDirs()
+	writeGate.Unlock()
 
-		code := 130
-		if sig == syscall.SIGTERM {
-			code = 143
-		}
+	signal.Reset(sig)
 
-		os.Exit(code)
-	}()
+	p, err := os.FindProcess(os.Getpid())
+	if err == nil {
+		err = p.Signal(sig)
+	}
+
+	if err != nil { // Windows can't send signals to itself.
+		os.Exit(130)
+	}
+
+	select {} // The signal ends the process.
 }
 
 // warnOut receives security warnings; tests replace it.

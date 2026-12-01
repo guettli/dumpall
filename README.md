@@ -74,7 +74,8 @@ encoding, not protection). Don't commit them unencrypted; use SOPS, Sealed
 Secrets or External Secrets for secrets in Git. To reduce accidental leaks,
 with `--dump-secrets` dumpall:
 
-- creates files with mode 0600 and directories with mode 0700, so only you can read them.
+- creates files with mode 0600 and directories with mode 0700, so only you
+  can read them (this includes missing parent directories of `--out-dir`).
 - removes the `kubectl.kubernetes.io/last-applied-configuration` annotation
   of Secrets: `kubectl apply` stores the whole manifest there, values included.
 - warns if the output directory is inside a git worktree.

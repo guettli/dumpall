@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,7 +116,7 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 }
 
 func TestMakeTempDir_RemoveAllTempDirs(t *testing.T) {
-	dir, _, err := makeTempDir("dumpall-test-*")
+	dir, remove, err := makeTempDir("dumpall-test-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,11 +130,55 @@ func TestMakeTempDir_RemoveAllTempDirs(t *testing.T) {
 		t.Errorf("temp dir mode %o, want 700", info.Mode().Perm())
 	}
 
+	tempDirs.mu.Lock()
+	handlerActive := tempDirs.signals != nil
+	tempDirs.mu.Unlock()
+
+	if !handlerActive {
+		t.Error("signal handler must be active while a temp dir exists")
+	}
+
 	removeAllTempDirs()
 
 	_, err = os.Stat(dir)
 	if !os.IsNotExist(err) {
 		t.Fatalf("temp dir %s must be removed, stat err: %v", dir, err)
+	}
+
+	remove()
+
+	tempDirs.mu.Lock()
+	handlerActive = tempDirs.signals != nil
+	tempDirs.mu.Unlock()
+
+	if handlerActive {
+		t.Error("signal handler must be stopped when no temp dir is left")
+	}
+}
+
+func TestProcessUnstructured_FailsAfterShutdown(t *testing.T) {
+	writeGate.Lock()
+	shuttingDown = true
+	writeGate.Unlock()
+
+	t.Cleanup(func() {
+		writeGate.Lock()
+		shuttingDown = false
+		writeGate.Unlock()
+	})
+
+	outDir := filepath.Join(t.TempDir(), "out")
+	opts := &options{quiet: true, dumpSecrets: true, outputDir: outDir}
+	item := &unstructured.Unstructured{Object: secretObject("fixture-shutdown")}
+
+	_, err := processUnstructured(item, true, opts)
+	if !errors.Is(err, errShuttingDown) {
+		t.Fatalf("want errShuttingDown, got %v", err)
+	}
+
+	_, err = os.Stat(outDir)
+	if !os.IsNotExist(err) {
+		t.Fatalf("out dir must not be created after shutdown, stat err: %v", err)
 	}
 }
 

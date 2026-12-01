@@ -150,8 +150,6 @@ func (v *pathValue) Set(s string) error { *v = pathValue(s); return nil }
 func (v *pathValue) Type() string       { return "path" }
 
 func main() {
-	cleanupTempDirsOnSignal()
-
 	err := buildRootCmd().Execute()
 	if err != nil {
 		os.Exit(1)
@@ -727,6 +725,10 @@ func warnDeprecated(feature, replacement string) {
 }
 
 func runCheckNormalizedCore(c checkNormalizedOpts, inputPath string) error {
+	if c.dumpSecrets {
+		fmt.Fprintln(warnOut, "Warning: --dump-secrets: the diff may show secret values in plaintext. Don't run it where the output gets logged (CI).")
+	}
+
 	// tempRaw: restructured without any ignore rules (the "before" side)
 	tempRaw, removeRaw, err := makeTempDir("dumpall-raw-*")
 	if err != nil {
@@ -1396,7 +1398,14 @@ func boundedWorkerCount(jobCount int) int {
 func processUnstructured(item *unstructured.Unstructured, isNamespaced bool, opts *options) (string, error) {
 	filePath := filepath.Join(opts.outputDir, normalize.RelPath(item, isNamespaced))
 
-	err := os.MkdirAll(filepath.Dir(filePath), opts.dirMode())
+	err := beginWrite()
+	if err != nil {
+		return "", err
+	}
+
+	defer writeGate.RUnlock()
+
+	err = os.MkdirAll(filepath.Dir(filePath), opts.dirMode())
 	if err != nil {
 		return "", fmt.Errorf("failed to create directory %s: %w", filepath.Dir(filePath), err)
 	}
