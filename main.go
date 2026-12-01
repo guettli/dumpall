@@ -221,6 +221,10 @@ use kubenorm directly.`,
 				}
 			}
 
+			if opts.dumpSecrets {
+				warnIfInGitWorktree(opts.outputDir)
+			}
+
 			return runDump(opts)
 		},
 	}
@@ -573,19 +577,23 @@ func runDiff(args []string) error {
 }
 
 func runDiffCore(d diffOpts, localDumpDir string) error {
-	tempA, err := os.MkdirTemp("", "dumpall-diff-a-*")
-	if err != nil {
-		return fmt.Errorf("failed to create temp dir: %w", err)
+	if d.dumpSecrets {
+		fmt.Fprintln(warnOut, "Warning: --dump-secrets: the diff shows secret values in plaintext. Don't run it where the output gets logged (CI).")
 	}
 
-	defer os.RemoveAll(tempA)
-
-	tempB, err := os.MkdirTemp("", "dumpall-diff-b-*")
+	tempA, removeA, err := makeTempDir("dumpall-diff-a-*")
 	if err != nil {
-		return fmt.Errorf("failed to create temp dir: %w", err)
+		return err
 	}
 
-	defer os.RemoveAll(tempB)
+	defer removeA()
+
+	tempB, removeB, err := makeTempDir("dumpall-diff-b-*")
+	if err != nil {
+		return err
+	}
+
+	defer removeB()
 
 	labelA := "cluster"
 	if d.readYamlFrom != "" {
@@ -717,21 +725,25 @@ func warnDeprecated(feature, replacement string) {
 }
 
 func runCheckNormalizedCore(c checkNormalizedOpts, inputPath string) error {
-	// tempRaw: restructured without any ignore rules (the "before" side)
-	tempRaw, err := os.MkdirTemp("", "dumpall-raw-*")
-	if err != nil {
-		return fmt.Errorf("failed to create temp dir: %w", err)
+	if c.dumpSecrets {
+		fmt.Fprintln(warnOut, "Warning: --dump-secrets: the diff may show secret values in plaintext. Don't run it where the output gets logged (CI).")
 	}
 
-	defer os.RemoveAll(tempRaw)
+	// tempRaw: restructured without any ignore rules (the "before" side)
+	tempRaw, removeRaw, err := makeTempDir("dumpall-raw-*")
+	if err != nil {
+		return err
+	}
+
+	defer removeRaw()
 
 	// tempNorm: restructured with ignore rules applied (the "after" side)
-	tempNorm, err := os.MkdirTemp("", "dumpall-norm-*")
+	tempNorm, removeNorm, err := makeTempDir("dumpall-norm-*")
 	if err != nil {
-		return fmt.Errorf("failed to create temp dir: %w", err)
+		return err
 	}
 
-	defer os.RemoveAll(tempNorm)
+	defer removeNorm()
 
 	buildOpts := func(outputDir string, useCommon bool, customConfig string) *options {
 		return &options{
@@ -1386,7 +1398,14 @@ func boundedWorkerCount(jobCount int) int {
 func processUnstructured(item *unstructured.Unstructured, isNamespaced bool, opts *options) (string, error) {
 	filePath := filepath.Join(opts.outputDir, normalize.RelPath(item, isNamespaced))
 
-	err := os.MkdirAll(filepath.Dir(filePath), 0o755)
+	err := beginWrite()
+	if err != nil {
+		return "", err
+	}
+
+	defer writeGate.RUnlock()
+
+	err = os.MkdirAll(filepath.Dir(filePath), opts.dirMode())
 	if err != nil {
 		return "", fmt.Errorf("failed to create directory %s: %w", filepath.Dir(filePath), err)
 	}
@@ -1400,6 +1419,8 @@ func processUnstructured(item *unstructured.Unstructured, isNamespaced bool, opt
 }
 
 func writeYAML(filePath string, obj map[string]any, opts *options) error {
+	stripLastApplied(obj)
+
 	err := opts.normOptions().Normalize(obj)
 	if err != nil {
 		return fmt.Errorf("normalizing %s: %w", filePath, err)
@@ -1408,7 +1429,7 @@ func writeYAML(filePath string, obj map[string]any, opts *options) error {
 	// O_EXCL: the output directory starts empty, so an existing file means
 	// two resources map to the same path ("a:b" and "a_b", or "A" and "a" on a
 	// case-insensitive file system). Fail instead of overwriting one.
-	file, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	file, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, opts.fileMode())
 	if errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("%s already exists: two resources map to the same file", filePath)
 	}

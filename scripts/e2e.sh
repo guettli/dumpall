@@ -72,7 +72,9 @@ kubectl apply -f "$manifests" >/dev/null
 kubectl apply -f "$repo/scripts/testdata/files/widget.yaml" >/dev/null 2>&1 || true
 kubectl wait --for condition=established crd/widgets.example.com >/dev/null
 kubectl apply -f "$repo/scripts/testdata/files/widget.yaml" >/dev/null
-kubectl create secret generic e2e-secret -n dumpall-e2e --from-literal=password=s3cret >/dev/null
+# --save-config: the Secret gets the last-applied-configuration annotation,
+# which contains the plaintext value.
+kubectl create secret generic e2e-secret -n dumpall-e2e --from-literal=password=s3cret --save-config >/dev/null
 secret_b64=$(printf s3cret | base64)
 
 echo "--- secrets are skipped by default"
@@ -84,6 +86,9 @@ echo "--- --dump-secrets writes stringData"
 dumpall -o "$work/raw" --dump-secrets
 grep -q "password: s3cret" "$work/raw/dumpall-e2e/Secret/e2e-secret.yaml" || fail "secret value missing in stringData"
 ! grep -q "$secret_b64" "$work/raw/dumpall-e2e/Secret/e2e-secret.yaml" || fail "secret value still base64-encoded"
+! grep -q "last-applied-configuration" "$work/raw/dumpall-e2e/Secret/e2e-secret.yaml" || fail "last-applied-configuration of Secret dumped"
+[ "$(stat -c %a "$work/raw/dumpall-e2e/Secret/e2e-secret.yaml")" = 600 ] || fail "secret dump file not 0600"
+[ "$(stat -c %a "$work/raw")" = 700 ] || fail "secret dump dir not 0700"
 
 echo "--- --dump-secrets --secrets-as-stringdata=false"
 dumpall -o "$work/raw-b64" --dump-secrets --secrets-as-stringdata=false

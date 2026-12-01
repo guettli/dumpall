@@ -9,6 +9,6 @@
 useDefault = true
 
 [[allowlists]]
-description = "Go tests use fake passwords"
+description = "Go tests and the e2e test use fake passwords"
 targetRules = ["generic-api-key", "generic-password", "generic-credential-uri"]
-paths = ['''_test\.go$''']
+paths = ['''_test\.go$''', '''^scripts/e2e\.sh$''']
