@@ -72,11 +72,15 @@ type dumpMeta struct {
 type options struct {
 	// norm caches the normalize options once the CRDs of the cluster are
 	// known, see loadCRDs.
-	norm                  *normalize.Options
-	outputDir             string
-	quiet                 bool
-	dumpSecrets           bool
-	secretsAsStringData   bool
+	norm                *normalize.Options
+	outputDir           string
+	quiet               bool
+	dumpSecrets         bool
+	secretsAsStringData bool
+	sopsRecipients      []string
+	// previousSecrets: the encrypted Secrets of the dump --clean-out-dir
+	// removes, keyed by path relative to outputDir (see reuseEncryptedSecret).
+	previousSecrets       map[string][]byte
 	dumpManagedFields     bool
 	cleanOutDir           bool
 	overwriteOutdir       bool
@@ -209,19 +213,32 @@ use kubenorm directly.`,
 				fmt.Fprintln(deprecationOut, "Warning: --remove-out-dir (-r) is deprecated and will be removed. Use --clean-out-dir.")
 			}
 
-			if opts.cleanOutDir {
-				err := checkRemovable(opts.outputDir)
-				if err != nil {
-					return err
+			// `--sops-age-recipient "$UNSET"` must not silently write plaintext.
+			if cmd.Flags().Changed("sops-age-recipient") &&
+				(len(opts.sopsRecipients) == 0 || slices.ContainsFunc(opts.sopsRecipients, func(r string) bool { return strings.TrimSpace(r) == "" })) {
+				return errors.New("--sops-age-recipient: empty recipient")
+			}
+
+			if len(opts.sopsRecipients) > 0 {
+				if !opts.dumpSecrets {
+					return errors.New("--sops-age-recipient requires --dump-secrets (-s)")
 				}
 
-				err = os.RemoveAll(opts.outputDir)
+				// Fail on a bad recipient before talking to the api-server.
+				_, err := encryptSecret([]byte("check: recipients\n"), opts.sopsRecipients)
 				if err != nil {
-					return fmt.Errorf("failed to remove out-dir %s: %w", opts.outputDir, err)
+					return fmt.Errorf("--sops-age-recipient: %w", err)
 				}
 			}
 
-			if opts.dumpSecrets {
+			if opts.cleanOutDir {
+				err := cleanOutDir(opts)
+				if err != nil {
+					return err
+				}
+			}
+
+			if opts.dumpSecrets && len(opts.sopsRecipients) == 0 {
 				warnIfInGitWorktree(opts.outputDir)
 			}
 
@@ -233,6 +250,7 @@ use kubenorm directly.`,
 	rootCmd.Flags().BoolVarP(&opts.quiet, "quiet", "q", false, "Quiet, suppress output")
 	rootCmd.Flags().BoolVarP(&opts.dumpSecrets, "dump-secrets", "s", false, "Dump secrets (disabled by default)")
 	rootCmd.Flags().BoolVar(&opts.secretsAsStringData, "secrets-as-stringdata", true, "With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data")
+	rootCmd.Flags().StringSliceVar(&opts.sopsRecipients, "sops-age-recipient", nil, "With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). `sops decrypt` reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes")
 	rootCmd.Flags().BoolVarP(&opts.dumpManagedFields, "dump-managed-fields", "m", false, "Dump managed fields (disabled by default)")
 	rootCmd.Flags().BoolVar(&opts.cleanOutDir, "clean-out-dir", false, "Remove out-dir before dumping (only if it contains nothing but *.yaml files)")
 	rootCmd.Flags().BoolVarP(&opts.cleanOutDir, "remove-out-dir", "r", false, "")
@@ -697,6 +715,30 @@ var deprecationOut io.Writer = os.Stderr
 
 // warnDeprecated tells the user that a feature moved to kubenorm. It is
 // printed even with --quiet: the feature will be removed.
+// cleanOutDir removes the out-dir for --clean-out-dir. With
+// --sops-age-recipient it keeps the encrypted Secrets in memory first, see
+// reuseEncryptedSecret.
+func cleanOutDir(opts *options) error {
+	err := checkRemovable(opts.outputDir)
+	if err != nil {
+		return err
+	}
+
+	if len(opts.sopsRecipients) > 0 {
+		opts.previousSecrets, err = readPreviousSecrets(opts.outputDir)
+		if err != nil {
+			return err
+		}
+	}
+
+	err = os.RemoveAll(opts.outputDir)
+	if err != nil {
+		return fmt.Errorf("failed to remove out-dir %s: %w", opts.outputDir, err)
+	}
+
+	return nil
+}
+
 // checkRemovable makes sure that dir looks like a dump: only directories
 // and *.yaml files. A typo like "--clean-out-dir -o ~" must not delete a
 // home directory.
@@ -905,6 +947,13 @@ func compareDirs(dirA, labelA, dirB, labelB, sourceA string) error {
 // at once, like kubenorm norm: CRDs in the input are known (quantity fields,
 // scope) and SOPS-encrypted documents are dropped.
 func readYAMLFrom(path string, opts *options) error {
+	path, cleanup, err := decryptSopsFiles(path, opts.dumpSecrets)
+	if err != nil {
+		return err
+	}
+
+	defer cleanup()
+
 	resources, err := normalize.ReadPaths([]string{path}, nil)
 	if err != nil {
 		return fmt.Errorf("--read-yaml-from: %w", err)
@@ -1421,9 +1470,47 @@ func processUnstructured(item *unstructured.Unstructured, isNamespaced bool, opt
 func writeYAML(filePath string, obj map[string]any, opts *options) error {
 	stripLastApplied(obj)
 
+	encrypt := len(opts.sopsRecipients) > 0 && obj["kind"] == kindSecret
+
+	// Before Normalize: the ignore config may remove resourceVersion.
+	versionHeader := ""
+	if encrypt {
+		versionHeader = secretVersionHeader(obj)
+	}
+
 	err := opts.normOptions().Normalize(obj)
 	if err != nil {
 		return fmt.Errorf("normalizing %s: %w", filePath, err)
+	}
+
+	header := []string{"https://github.com/guettli/dumpall version: " + getBuildVersion()}
+	if opts.comment != "" {
+		header = append(header, opts.comment)
+	}
+
+	if versionHeader != "" {
+		header = append(header, versionHeader)
+	}
+
+	var buf bytes.Buffer
+
+	err = normalize.Encode(&buf, obj, header...)
+	if err != nil {
+		return fmt.Errorf("failed to encode YAML for %s: %w", filePath, err)
+	}
+
+	data := buf.Bytes()
+
+	if encrypt {
+		data, err = encryptSecret(data, opts.sopsRecipients)
+		if err != nil {
+			return fmt.Errorf("%s: %w", filePath, err)
+		}
+
+		rel, err := filepath.Rel(opts.outputDir, filePath)
+		if err == nil && opts.readYamlFrom == "" {
+			data = reuseEncryptedSecret(opts.previousSecrets[rel], data, versionHeader)
+		}
 	}
 
 	// O_EXCL: the output directory starts empty, so an existing file means
@@ -1440,12 +1527,7 @@ func writeYAML(filePath string, obj map[string]any, opts *options) error {
 
 	defer file.Close()
 
-	header := []string{"https://github.com/guettli/dumpall version: " + getBuildVersion()}
-	if opts.comment != "" {
-		header = append(header, opts.comment)
-	}
-
-	err = normalize.Encode(file, obj, header...)
+	_, err = file.Write(data)
 	if err != nil {
 		return fmt.Errorf("failed to write YAML to file %s: %w", filePath, err)
 	}
