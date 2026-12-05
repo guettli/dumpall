@@ -78,6 +78,19 @@ type options struct {
 	dumpSecrets         bool
 	secretsAsStringData bool
 	sopsRecipients      []string
+	// sealedSecretsCert / sealedSecretsController: where the Sealed Secrets
+	// certificate comes from; sealer is loaded from it (see loadSealer).
+	sealedSecretsCert       string
+	sealedSecretsController string
+	sealer                  *sealer
+	// sealedKeys: the controller's private keys, to unseal for a diff.
+	sealedKeys []string
+	// skipSealedSecretOwned: skip Secrets the controller created from a
+	// SealedSecret (see ownedBySealedSecret).
+	skipSealedSecretOwned bool
+	// skipSecrets: skip Secrets read from files, like the api-server side
+	// skips them without --dump-secrets (diff against the cluster).
+	skipSecrets bool
 	// previousSecrets: the encrypted Secrets of the dump --clean-out-dir
 	// removes, keyed by path relative to outputDir (see reuseEncryptedSecret).
 	previousSecrets       map[string][]byte
@@ -231,6 +244,11 @@ use kubenorm directly.`,
 				}
 			}
 
+			err = setupSealing(cmd, opts)
+			if err != nil {
+				return err
+			}
+
 			if opts.cleanOutDir {
 				err := cleanOutDir(opts)
 				if err != nil {
@@ -238,7 +256,7 @@ use kubenorm directly.`,
 				}
 			}
 
-			if opts.dumpSecrets && len(opts.sopsRecipients) == 0 {
+			if opts.dumpSecrets && len(opts.sopsRecipients) == 0 && opts.sealer == nil {
 				warnIfInGitWorktree(opts.outputDir)
 			}
 
@@ -251,6 +269,8 @@ use kubenorm directly.`,
 	rootCmd.Flags().BoolVarP(&opts.dumpSecrets, "dump-secrets", "s", false, "Dump secrets (disabled by default)")
 	rootCmd.Flags().BoolVar(&opts.secretsAsStringData, "secrets-as-stringdata", true, "With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data")
 	rootCmd.Flags().StringSliceVar(&opts.sopsRecipients, "sops-age-recipient", nil, "With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). `sops decrypt` reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes")
+	rootCmd.Flags().StringVar(&opts.sealedSecretsCert, "sealed-secrets-cert", "", "With --dump-secrets (-s): write Secrets as SealedSecrets (https://github.com/bitnami-labs/sealed-secrets), sealed with this certificate (file or URL, like kubeseal --cert). `kubectl apply` works directly, the controller creates the Secrets. Secrets created by a SealedSecret are skipped (the SealedSecret is in the dump). With --clean-out-dir, unchanged Secrets keep their sealed file")
+	rootCmd.Flags().StringVar(&opts.sealedSecretsController, "sealed-secrets-controller", "", "Like --sealed-secrets-cert, but fetch the certificate from the controller through the api-server (namespace/name, e.g. kube-system/sealed-secrets-controller)")
 	rootCmd.Flags().BoolVarP(&opts.dumpManagedFields, "dump-managed-fields", "m", false, "Dump managed fields (disabled by default)")
 	rootCmd.Flags().BoolVar(&opts.cleanOutDir, "clean-out-dir", false, "Remove out-dir before dumping (only if it contains nothing but *.yaml files)")
 	rootCmd.Flags().BoolVarP(&opts.cleanOutDir, "remove-out-dir", "r", false, "")
@@ -416,10 +436,7 @@ var kubeconfigFlags struct {
 // current-context). If announce is set, it prints the context it uses to
 // stderr, so reading the wrong cluster does not happen silently.
 func restConfig(announce bool) (*rest.Config, error) {
-	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
-	loadingRules.ExplicitPath = kubeconfigFlags.path
-	configOverrides := &clientcmd.ConfigOverrides{CurrentContext: kubeconfigFlags.context}
-	kubeconfig := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, configOverrides)
+	kubeconfig := kubeClientConfig()
 
 	config, err := kubeconfig.ClientConfig()
 	if err != nil {
@@ -431,6 +448,16 @@ func restConfig(announce bool) (*rest.Config, error) {
 	}
 
 	return config, nil
+}
+
+// kubeClientConfig reads the kubeconfig (--kubeconfig, $KUBECONFIG or
+// ~/.kube/config) with the selected context (--context or current-context).
+func kubeClientConfig() clientcmd.ClientConfig { //nolint:ireturn // clientcmd only offers the interface
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	loadingRules.ExplicitPath = kubeconfigFlags.path
+	configOverrides := &clientcmd.ConfigOverrides{CurrentContext: kubeconfigFlags.context}
+
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, configOverrides)
 }
 
 // announceContext prints the context and api-server dumpall reads from.
@@ -517,6 +544,7 @@ type diffOpts struct {
 	skipNameGlob         string
 	excludeNamespacesCSV string
 	ignoreConfigFile     string
+	sealedKeys           []string
 	dumpSecrets          bool
 	skipOwned            bool
 	quiet                bool
@@ -551,6 +579,7 @@ func buildDiffCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&d.noCommonIgnoreConfig, "no-common-ignore-config", false, "Disable the embedded common ignore config (compare raw resources)")
 	cmd.Flags().BoolVarP(&d.dumpSecrets, "dump-secrets", "s", false, "Include secret values in comparison")
 	cmd.Flags().BoolVarP(&d.skipOwned, "skip-owned", "O", false, "Skip resources with a controlling owner reference")
+	cmd.Flags().StringSliceVar(&d.sealedKeys, "sealed-secrets-key", nil, sealedKeyFlagHelp)
 	cmd.Flags().BoolVarP(&d.quiet, "quiet", "q", true, "Suppress progress output")
 
 	return cmd
@@ -574,6 +603,7 @@ func runDiff(args []string) error {
 	fs.BoolVar(&d.noCommonIgnoreConfig, "no-common-ignore-config", false, "Disable the embedded common ignore config (compare raw resources)")
 	fs.BoolVarP(&d.dumpSecrets, "dump-secrets", "s", false, "Include secret values in comparison")
 	fs.BoolVarP(&d.skipOwned, "skip-owned", "O", false, "Skip resources with a controlling owner reference")
+	fs.StringSliceVar(&d.sealedKeys, "sealed-secrets-key", nil, sealedKeyFlagHelp)
 	fs.BoolVarP(&d.quiet, "quiet", "q", true, "Suppress progress output")
 
 	fs.Usage = func() {
@@ -618,6 +648,9 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 		labelA = d.readYamlFrom
 	}
 
+	// A dump with SealedSecrets skipped the Secrets owned by a SealedSecret.
+	skipSealedSecretOwned := dumpHasSealedSecrets(localDumpDir)
+
 	buildOpts := func(outputDir, readFrom string) *options {
 		return &options{
 			outputDir:             outputDir,
@@ -631,6 +664,8 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 			dumpSecrets:           d.dumpSecrets,
 			secretsAsStringData:   true,
 			skipOwned:             d.skipOwned,
+			skipSealedSecretOwned: skipSealedSecretOwned,
+			sealedKeys:            d.sealedKeys,
 			ignoreConfigUseCommon: !d.noCommonIgnoreConfig,
 			quiet:                 d.quiet,
 			overwriteOutdir:       true,
@@ -651,6 +686,8 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	}
 
 	optsB := buildOpts(tempB, localDumpDir)
+	// Without --dump-secrets the cluster side has no Secrets at all.
+	optsB.skipSecrets = d.readYamlFrom == "" && !d.dumpSecrets
 
 	err = finalizeOpts(optsB)
 	if err != nil {
@@ -724,7 +761,7 @@ func cleanOutDir(opts *options) error {
 		return err
 	}
 
-	if len(opts.sopsRecipients) > 0 {
+	if len(opts.sopsRecipients) > 0 || opts.sealer != nil {
 		opts.previousSecrets, err = readPreviousSecrets(opts.outputDir)
 		if err != nil {
 			return err
@@ -947,7 +984,7 @@ func compareDirs(dirA, labelA, dirB, labelB, sourceA string) error {
 // at once, like kubenorm norm: CRDs in the input are known (quantity fields,
 // scope) and SOPS-encrypted documents are dropped.
 func readYAMLFrom(path string, opts *options) error {
-	path, cleanup, err := decryptSopsFiles(path, opts.dumpSecrets)
+	path, cleanup, err := decryptDumpFiles(path, opts.dumpSecrets, opts.sealedKeys)
 	if err != nil {
 		return err
 	}
@@ -958,6 +995,14 @@ func readYAMLFrom(path string, opts *options) error {
 	if err != nil {
 		return fmt.Errorf("--read-yaml-from: %w", err)
 	}
+
+	// Before Process: the common ignore config drops ownerReferences.
+	resources = slices.DeleteFunc(resources, func(r normalize.Resource) bool {
+		u := r.Unstructured()
+
+		return (opts.skipSealedSecretOwned && ownedBySealedSecret(u)) ||
+			(opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1")
+	})
 
 	resources, err = opts.normOptions().Process(resources)
 	if err != nil {
@@ -1471,16 +1516,30 @@ func writeYAML(filePath string, obj map[string]any, opts *options) error {
 	stripLastApplied(obj)
 
 	encrypt := len(opts.sopsRecipients) > 0 && obj["kind"] == kindSecret
+	seal := opts.sealer != nil && obj["kind"] == kindSecret
 
 	// Before Normalize: the ignore config may remove resourceVersion.
 	versionHeader := ""
-	if encrypt {
+
+	switch {
+	case encrypt:
 		versionHeader = secretVersionHeader(obj)
+	case seal:
+		versionHeader = opts.sealer.versionHeader(obj)
 	}
 
 	err := opts.normOptions().Normalize(obj)
 	if err != nil {
 		return fmt.Errorf("normalizing %s: %w", filePath, err)
+	}
+
+	if seal {
+		warnIfSealingKeys(obj)
+
+		obj, err = opts.sealer.seal(obj)
+		if err != nil {
+			return fmt.Errorf("%s: %w", filePath, err)
+		}
 	}
 
 	header := []string{"https://github.com/guettli/dumpall version: " + getBuildVersion()}
@@ -1506,7 +1565,9 @@ func writeYAML(filePath string, obj map[string]any, opts *options) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", filePath, err)
 		}
+	}
 
+	if encrypt || seal {
 		rel, err := filepath.Rel(opts.outputDir, filePath)
 		if err == nil && opts.readYamlFrom == "" {
 			data = reuseEncryptedSecret(opts.previousSecrets[rel], data, versionHeader)
@@ -1578,6 +1639,10 @@ func getVersion(groupVersion string) string {
 }
 
 func shouldProcessItem(item *unstructured.Unstructured, isNamespaced bool, opts *options) bool {
+	if opts.skipSealedSecretOwned && ownedBySealedSecret(item) {
+		return false
+	}
+
 	if opts.resourceNameFilter != nil {
 		ns := item.GetNamespace()
 		if !isNamespaced || ns == "" {

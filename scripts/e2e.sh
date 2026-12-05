@@ -109,6 +109,41 @@ dumpall -o "$work/enc" --clean-out-dir --dump-secrets --sops-age-recipient "$rec
 ! cmp -s "$work/enc-first.yaml" "$work/enc/$enc_secret" || fail "changed secret kept its old encrypted file"
 kubectl patch secret e2e-secret -n dumpall-e2e -p '{"stringData":{"password":"s3cret"}}' >/dev/null
 
+echo "--- --sealed-secrets-cert writes SealedSecrets, unchanged ones keep their file"
+sealed_version=$(cd "$repo" && go list -m -f '{{.Version}}' github.com/bitnami/sealed-secrets)
+kubeseal() { go run "github.com/bitnami/sealed-secrets/cmd/kubeseal@$sealed_version" "$@"; }
+openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj /CN=sealed-secret \
+	-keyout "$work/sealed.key" -out "$work/sealed.crt" 2>/dev/null
+# A Secret the controller created from a SealedSecret: the SealedSecret is
+# the source, the Secret is not sealed again. (No garbage collector runs.)
+kubectl create secret generic from-sealed -n dumpall-e2e --from-literal=password=owned-value --dry-run=client -o json |
+	jq '.metadata.ownerReferences=[{apiVersion:"bitnami.com/v1alpha1",kind:"SealedSecret",name:"from-sealed",uid:"00000000-0000-0000-0000-000000000001",controller:true}]' |
+	kubectl create -f - >/dev/null
+sealed_secret=dumpall-e2e/Secret/e2e-secret.yaml
+dumpall -o "$work/sealed" --dump-secrets --sealed-secrets-cert "$work/sealed.crt"
+grep -q "kind: SealedSecret" "$work/sealed/$sealed_secret" || fail "secret not sealed"
+! grep -rq -e s3cret -e owned-value -e "$secret_b64" "$work/sealed" || fail "plaintext secret value in the sealed dump"
+[ ! -e "$work/sealed/dumpall-e2e/Secret/from-sealed.yaml" ] || fail "Secret owned by a SealedSecret was sealed"
+kubeseal --recovery-unseal --recovery-private-key "$work/sealed.key" -o yaml <"$work/sealed/$sealed_secret" |
+	grep -q "password: $secret_b64" || fail "kubeseal can't unseal the SealedSecret"
+cp "$work/sealed/$sealed_secret" "$work/sealed-first.yaml"
+dumpall -o "$work/sealed" --clean-out-dir --dump-secrets --sealed-secrets-cert "$work/sealed.crt"
+cmp -s "$work/sealed-first.yaml" "$work/sealed/$sealed_secret" || fail "unchanged secret was sealed again"
+"$work/dumpall" diff -s --sealed-secrets-key "$work/sealed.key" --kind Secret -n dumpall-e2e "$work/sealed" >"$work/sealeddiff.log" 2>&1 \
+	|| { cat "$work/sealeddiff.log"; fail "diff -s against the sealed dump found differences"; }
+"$work/dumpall" diff --kind Secret -n dumpall-e2e "$work/sealed" >"$work/sealeddiff.log" 2>&1 \
+	|| { cat "$work/sealeddiff.log"; fail "diff (redacted) against the sealed dump found differences"; }
+# The dump applies as is (the CRD is enough, there is no controller).
+kubectl apply -f "$(go env GOMODCACHE)/github.com/bitnami/sealed-secrets@$sealed_version/helm/sealed-secrets/crds/bitnami.com_sealedsecrets.yaml" >/dev/null
+kubectl wait --for condition=established crd/sealedsecrets.bitnami.com >/dev/null
+kubectl apply --server-side --dry-run=server -f "$work/sealed/$sealed_secret" >/dev/null || fail "kubectl can't apply the SealedSecret"
+kubectl patch secret e2e-secret -n dumpall-e2e -p '{"stringData":{"password":"changed"}}' >/dev/null
+dumpall -o "$work/sealed" --clean-out-dir --dump-secrets --sealed-secrets-cert "$work/sealed.crt"
+! cmp -s "$work/sealed-first.yaml" "$work/sealed/$sealed_secret" || fail "changed secret kept its old sealed file"
+kubectl patch secret e2e-secret -n dumpall-e2e -p '{"stringData":{"password":"s3cret"}}' >/dev/null
+kubectl delete secret from-sealed -n dumpall-e2e >/dev/null
+kubectl delete crd sealedsecrets.bitnami.com >/dev/null
+
 echo "--- --dump-secrets --secrets-as-stringdata=false"
 dumpall -o "$work/raw-b64" --dump-secrets --secrets-as-stringdata=false
 grep -q "password: $secret_b64" "$work/raw-b64/dumpall-e2e/Secret/e2e-secret.yaml" || fail "base64 secret value missing"
