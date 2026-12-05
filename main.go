@@ -67,6 +67,9 @@ var labelSelectors = map[string]string{
 type dumpMeta struct {
 	DumpedAt    time.Time `yaml:"dumpedAt"`
 	ClusterHost string    `yaml:"clusterHost"`
+	// SealedSecretsCert: the fingerprint of the certificate the Secrets were
+	// sealed with (--sealed-secrets-cert), empty if not sealed.
+	SealedSecretsCert string `yaml:"sealedSecretsCert,omitempty"`
 }
 
 type options struct {
@@ -88,6 +91,9 @@ type options struct {
 	// skipSealedSecretOwned: skip Secrets the controller created from a
 	// SealedSecret (see ownedBySealedSecret).
 	skipSealedSecretOwned bool
+	// sealedSecretNames: namespace/name of the SealedSecrets in the cluster
+	// (with skipSealedSecretOwned, see listSealedSecretNames).
+	sealedSecretNames map[string]struct{}
 	// skipSecrets: skip Secrets read from files, like the api-server side
 	// skips them without --dump-secrets (diff against the cluster).
 	skipSecrets bool
@@ -269,7 +275,7 @@ use kubenorm directly.`,
 	rootCmd.Flags().BoolVarP(&opts.dumpSecrets, "dump-secrets", "s", false, "Dump secrets (disabled by default)")
 	rootCmd.Flags().BoolVar(&opts.secretsAsStringData, "secrets-as-stringdata", true, "With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data")
 	rootCmd.Flags().StringSliceVar(&opts.sopsRecipients, "sops-age-recipient", nil, "With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). `sops decrypt` reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes")
-	rootCmd.Flags().StringVar(&opts.sealedSecretsCert, "sealed-secrets-cert", "", "With --dump-secrets (-s): write Secrets as SealedSecrets (https://github.com/bitnami-labs/sealed-secrets), sealed with this certificate (file or URL, like kubeseal --cert). `kubectl apply` works directly, the controller creates the Secrets. Secrets created by a SealedSecret are skipped (the SealedSecret is in the dump). With --clean-out-dir, unchanged Secrets keep their sealed file")
+	rootCmd.Flags().StringVar(&opts.sealedSecretsCert, "sealed-secrets-cert", "", "With --dump-secrets (-s): write Secrets as SealedSecrets (https://github.com/bitnami-labs/sealed-secrets), sealed with this certificate (file or URL, like kubeseal --cert). 'kubectl apply' works directly, the controller creates the Secrets. Secrets created by a SealedSecret are skipped (the SealedSecret is their source). With --clean-out-dir, unchanged Secrets keep their sealed file")
 	rootCmd.Flags().StringVar(&opts.sealedSecretsController, "sealed-secrets-controller", "", "Like --sealed-secrets-cert, but fetch the certificate from the controller through the api-server (namespace/name, e.g. kube-system/sealed-secrets-controller)")
 	rootCmd.Flags().BoolVarP(&opts.dumpManagedFields, "dump-managed-fields", "m", false, "Dump managed fields (disabled by default)")
 	rootCmd.Flags().BoolVar(&opts.cleanOutDir, "clean-out-dir", false, "Remove out-dir before dumping (only if it contains nothing but *.yaml files)")
@@ -526,12 +532,24 @@ func runDump(opts *options) error {
 		return fmt.Errorf("failed to discover resources: %w", err)
 	}
 
+	if opts.skipSealedSecretOwned {
+		opts.sealedSecretNames, err = listSealedSecretNames(dynClient)
+		if err != nil {
+			return err
+		}
+	}
+
 	err = readFromAPIServer(dynClient, resourceList, opts)
 	if err != nil {
 		return err
 	}
 
-	return writeDumpMeta(opts.outputDir, config.Host)
+	sealedCert := ""
+	if opts.sealer != nil {
+		sealedCert = opts.sealer.fingerprint
+	}
+
+	return writeDumpMeta(opts.outputDir, config.Host, sealedCert)
 }
 
 var errDiffsFound = errors.New("differences found")
@@ -649,7 +667,12 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	}
 
 	// A dump with SealedSecrets skipped the Secrets owned by a SealedSecret.
-	skipSealedSecretOwned := dumpHasSealedSecrets(localDumpDir)
+	skipSealedSecretOwned := dumpHasSealedSecrets(localDumpDir) || dumpHasSealedSecrets(d.readYamlFrom)
+
+	meta, metaErr := readDumpMeta(localDumpDir)
+	if metaErr == nil && meta.SealedSecretsCert != "" {
+		skipSealedSecretOwned = true
+	}
 
 	buildOpts := func(outputDir, readFrom string) *options {
 		return &options{
@@ -1000,7 +1023,7 @@ func readYAMLFrom(path string, opts *options) error {
 	resources = slices.DeleteFunc(resources, func(r normalize.Resource) bool {
 		u := r.Unstructured()
 
-		return (opts.skipSealedSecretOwned && ownedBySealedSecret(u)) ||
+		return (opts.skipSealedSecretOwned && createdBySealedSecret(u, opts.sealedSecretNames)) ||
 			(opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1")
 	})
 
@@ -1515,8 +1538,8 @@ func processUnstructured(item *unstructured.Unstructured, isNamespaced bool, opt
 func writeYAML(filePath string, obj map[string]any, opts *options) error {
 	stripLastApplied(obj)
 
-	encrypt := len(opts.sopsRecipients) > 0 && obj["kind"] == kindSecret
-	seal := opts.sealer != nil && obj["kind"] == kindSecret
+	encrypt := len(opts.sopsRecipients) > 0 && isCoreSecret(obj)
+	seal := opts.sealer != nil && isCoreSecret(obj)
 
 	// Before Normalize: the ignore config may remove resourceVersion.
 	versionHeader := ""
@@ -1639,7 +1662,7 @@ func getVersion(groupVersion string) string {
 }
 
 func shouldProcessItem(item *unstructured.Unstructured, isNamespaced bool, opts *options) bool {
-	if opts.skipSealedSecretOwned && ownedBySealedSecret(item) {
+	if opts.skipSealedSecretOwned && createdBySealedSecret(item, opts.sealedSecretNames) {
 		return false
 	}
 
@@ -1658,10 +1681,11 @@ func shouldProcessItem(item *unstructured.Unstructured, isNamespaced bool, opts 
 	return opts.normOptions().Include(item, isNamespaced)
 }
 
-func writeDumpMeta(outputDir, clusterHost string) error {
+func writeDumpMeta(outputDir, clusterHost, sealedSecretsCert string) error {
 	m := dumpMeta{
-		DumpedAt:    time.Now().UTC(),
-		ClusterHost: clusterHost,
+		DumpedAt:          time.Now().UTC(),
+		ClusterHost:       clusterHost,
+		SealedSecretsCert: sealedSecretsCert,
 	}
 
 	data, err := yaml.Marshal(m)

@@ -321,7 +321,7 @@ func decryptFile(src string, b []byte, dumpSecrets bool, sealedKeys []string) ([
 		}
 
 		if len(sealedKeys) == 0 {
-			return nil, fmt.Errorf("%s is a SealedSecret: comparing the values needs %s", src, sealedSecretsKeyHelp)
+			return nil, fmt.Errorf("%s is a SealedSecret: reading its values needs %s", src, sealedSecretsKeyHelp)
 		}
 
 		b, err = unsealToSecret(b, sealedKeys)

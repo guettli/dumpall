@@ -168,6 +168,35 @@ func TestOwnedBySealedSecret(t *testing.T) {
 	if ownedBySealedSecret(item) {
 		t.Fatal("other group: not owned")
 	}
+
+	// Patch mode / skip-set-owner-references: no owner reference, but a
+	// SealedSecret of the same name.
+	plain := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": kindSecret}}
+	plain.SetNamespace("ns")
+	plain.SetName("x")
+
+	if createdBySealedSecret(plain, nil) {
+		t.Fatal("no SealedSecret: not created by one")
+	}
+
+	if !createdBySealedSecret(plain, map[string]struct{}{"ns/x": {}}) {
+		t.Fatal("SealedSecret of the same name: created by it")
+	}
+}
+
+// TestWriteYAML_SealsOnlyCoreSecrets: a custom resource of kind Secret is
+// no core Secret and is written as it is.
+func TestWriteYAML_SealsOnlyCoreSecrets(t *testing.T) {
+	t.Parallel()
+
+	certFile, _ := sealedTestKeys(t)
+	obj := sealableSecret("v", "1")
+	obj[testAPIVersion] = "example.com/v1"
+
+	b := writeSecretFile(t, t.TempDir(), obj, &options{quiet: true, dumpSecrets: true, sealer: testSealer(t, certFile)})
+	if bytes.Contains(b, []byte("SealedSecret")) {
+		t.Fatalf("custom resource sealed:\n%s", b)
+	}
 }
 
 // TestRunDiff_SealedDump: dumpall diff unseals SealedSecrets written by

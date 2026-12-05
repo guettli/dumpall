@@ -23,7 +23,11 @@ import (
 	"github.com/bitnami/sealed-secrets/pkg/kubeseal"
 	"github.com/guettli/kubenorm/normalize"
 	"github.com/spf13/pflag"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	yaml "sigs.k8s.io/yaml/goyaml.v3"
@@ -33,7 +37,7 @@ const (
 	kindSealedSecret       = "SealedSecret"
 	sealedSecretsGroup     = "bitnami.com"
 	sealedSecretsKeyLabel  = "sealedsecrets.bitnami.com/sealed-secrets-key"
-	sealedSecretsKeyHelp   = "--sealed-secrets-key (the controller's private key, e.g. from `kubectl get secret -n kube-system -l " + sealedSecretsKeyLabel + " -o yaml`)"
+	sealedSecretsKeyHelp   = "the controller's private key: dumpall diff -s --sealed-secrets-key (e.g. from 'kubectl get secret -n kube-system -l " + sealedSecretsKeyLabel + " -o yaml')"
 	sealedValueMinBase64   = 300 // RSA-2048 alone gives 256 bytes (344 in base64)
 	sealedCertHeaderPrefix = "sealed-secrets cert: "
 )
@@ -170,11 +174,31 @@ func warnIfSealingKeys(obj map[string]any) {
 	})
 }
 
-// ownedBySealedSecret: the controller created this Secret from a SealedSecret,
-// which is in the dump already. Sealing the Secret, too, would give two
-// SealedSecrets for the same name.
+// isCoreSecret: a core/v1 Secret, not a custom resource of kind Secret.
+func isCoreSecret(obj map[string]any) bool {
+	return obj["kind"] == kindSecret && obj["apiVersion"] == "v1"
+}
+
+// createdBySealedSecret: the controller created this Secret from a
+// SealedSecret, which is the source. Sealing the Secret, too, would give two
+// SealedSecrets for the same name. The controller sets no owner reference
+// with the skip-set-owner-references annotation or in patch mode, so a
+// SealedSecret of the same namespace and name counts, too.
+func createdBySealedSecret(item *unstructured.Unstructured, sealedSecretNames map[string]struct{}) bool {
+	if !isCoreSecret(item.Object) {
+		return false
+	}
+
+	if _, ok := sealedSecretNames[item.GetNamespace()+"/"+item.GetName()]; ok {
+		return true
+	}
+
+	return ownedBySealedSecret(item)
+}
+
+// ownedBySealedSecret: the Secret has a SealedSecret as controller.
 func ownedBySealedSecret(item *unstructured.Unstructured) bool {
-	if item.GetKind() != kindSecret {
+	if !isCoreSecret(item.Object) {
 		return false
 	}
 
@@ -315,7 +339,30 @@ func dumpHasSealedSecrets(path string) bool {
 
 var errFound = errors.New("found")
 
-const sealedKeyFlagHelp = "Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML: `kubectl get secret -n kube-system -l " + sealedSecretsKeyLabel + " -o yaml`), to compare the values of SealedSecrets written by --sealed-secrets-cert. Needed with --dump-secrets (-s)"
+var sealedSecretsGVR = schema.GroupVersionResource{Group: sealedSecretsGroup, Version: "v1alpha1", Resource: "sealedsecrets"}
+
+// listSealedSecretNames returns namespace/name of all SealedSecrets in the
+// cluster. Without the CRD there are none.
+func listSealedSecretNames(client dynamic.Interface) (map[string]struct{}, error) {
+	names := map[string]struct{}{}
+
+	list, err := client.Resource(sealedSecretsGVR).List(context.TODO(), meta.ListOptions{})
+	if apierrors.IsNotFound(err) {
+		return names, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("listing SealedSecrets: %w", err)
+	}
+
+	for _, item := range list.Items {
+		names[item.GetNamespace()+"/"+item.GetName()] = struct{}{}
+	}
+
+	return names, nil
+}
+
+const sealedKeyFlagHelp = "Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML: 'kubectl get secret -n kube-system -l " + sealedSecretsKeyLabel + " -o yaml'), to compare the values of SealedSecrets written by --sealed-secrets-cert. Needed with --dump-secrets (-s)"
 
 // setupSealing checks the --sealed-secrets-* flags and loads the certificate
 // before anything is read from the api-server.
