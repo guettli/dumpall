@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/spf13/cobra"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -182,6 +184,51 @@ func TestRootCmd_SecretsAsStringDataIsDefault(t *testing.T) {
 	flag := buildRootCmd().Flags().Lookup("secrets-as-stringdata")
 	if flag == nil || flag.DefValue != "true" {
 		t.Fatalf("--secrets-as-stringdata must default to true, got %+v", flag)
+	}
+}
+
+// TestRootCmd_KubeconfigFlagsPerCommand: --kubeconfig and --context must be
+// stored per command tree. With a package-level variable the commands which
+// tests build in parallel share one address (data race) and overwrite each
+// other's values.
+func TestRootCmd_KubeconfigFlagsPerCommand(t *testing.T) {
+	t.Parallel()
+
+	cmds := make([]*cobra.Command, 2)
+
+	var wg sync.WaitGroup
+
+	for i := range cmds {
+		wg.Go(func() {
+			cmds[i] = buildRootCmd()
+		})
+	}
+
+	wg.Wait()
+
+	for _, name := range []string{"kubeconfig", "context"} {
+		err := cmds[0].PersistentFlags().Set(name, "value-of-first-command")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		got := cmds[1].PersistentFlags().Lookup(name).Value.String()
+		if got != "" {
+			t.Errorf("--%s leaked into the second command: %q", name, got)
+		}
+	}
+}
+
+// TestRestConfig_UsesKubeconfigOptions: the flags must reach the client
+// config, so a bogus --kubeconfig fails instead of being ignored.
+func TestRestConfig_UsesKubeconfigOptions(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "does-not-exist")
+
+	_, err := restConfig(&kubeconfigOptions{path: path}, false)
+	if err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("want an error mentioning %q, got: %v", path, err)
 	}
 }
 

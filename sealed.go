@@ -50,8 +50,8 @@ type sealer struct {
 
 // loadSealer reads the certificate like kubeseal does: from a file or URL
 // (cert), or from the controller through the api-server proxy (controller,
-// "namespace/name"). An expired certificate is an error.
-func loadSealer(cert, controller string) (*sealer, error) {
+// "namespace/name"), read with kc. An expired certificate is an error.
+func loadSealer(cert, controller string, kc *kubeconfigOptions) (*sealer, error) {
 	var (
 		controllerNs, controllerName string
 		clientConfig                 kubeseal.ClientConfig
@@ -64,7 +64,7 @@ func loadSealer(cert, controller string) (*sealer, error) {
 		}
 
 		controllerNs, controllerName = ns, name
-		clientConfig = kubeClientConfig()
+		clientConfig = kubeClientConfig(kc)
 	}
 
 	r, err := kubeseal.OpenCert(context.Background(), clientConfig, controllerNs, controllerName, cert)
@@ -391,7 +391,7 @@ func setupSealing(cmd interface{ Flags() *pflag.FlagSet }, opts *options) error 
 		return errors.New("--sealed-secrets-cert/--sealed-secrets-controller: empty value")
 	}
 
-	s, err := loadSealer(opts.sealedSecretsCert, opts.sealedSecretsController)
+	s, err := loadSealer(opts.sealedSecretsCert, opts.sealedSecretsController, opts.kubeconfig)
 	if err != nil {
 		return err
 	}

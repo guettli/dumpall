@@ -127,6 +127,9 @@ type options struct {
 	// silently).
 	announceContext    bool
 	resourceNameFilter map[resourceNameKey]struct{}
+	// kubeconfig holds --kubeconfig and --context. Nil means defaults
+	// ($KUBECONFIG or ~/.kube/config, current-context).
+	kubeconfig *kubeconfigOptions
 }
 
 type resourceNameKey struct {
@@ -180,7 +183,8 @@ func main() {
 }
 
 func buildRootCmd() *cobra.Command {
-	opts := &options{outputDir: "out"}
+	kubeconfig := &kubeconfigOptions{}
+	opts := &options{outputDir: "out", kubeconfig: kubeconfig}
 
 	rootCmd := &cobra.Command{
 		Use:   toolNameForUsageOutput,
@@ -297,12 +301,12 @@ use kubenorm directly.`,
 	_ = rootCmd.Flags().MarkHidden("file-name")
 	_ = rootCmd.Flags().MarkHidden("dir")
 
-	rootCmd.PersistentFlags().StringVar(&kubeconfigFlags.path, "kubeconfig", "", "Path to the kubeconfig file (default: $KUBECONFIG or ~/.kube/config)")
-	rootCmd.PersistentFlags().StringVar(&kubeconfigFlags.context, "context", "", "The kubeconfig context to use (default: current-context)")
+	rootCmd.PersistentFlags().StringVar(&kubeconfig.path, "kubeconfig", "", "Path to the kubeconfig file (default: $KUBECONFIG or ~/.kube/config)")
+	rootCmd.PersistentFlags().StringVar(&kubeconfig.context, "context", "", "The kubeconfig context to use (default: current-context)")
 
-	rootCmd.AddCommand(buildDiffCmd())
+	rootCmd.AddCommand(buildDiffCmd(kubeconfig))
 	rootCmd.AddCommand(buildCheckNormalizedCmd())
-	rootCmd.AddCommand(buildTopChurnCmd())
+	rootCmd.AddCommand(buildTopChurnCmd(kubeconfig))
 	rootCmd.AddCommand(buildShowCommonIgnoreConfigCmd())
 	rootCmd.AddCommand(buildVersionCmd())
 	rootCmd.AddCommand(buildGendocsCmd())
@@ -430,19 +434,26 @@ func (o *options) normOptions() *normalize.Options {
 	}
 }
 
-// kubeconfigFlags holds the global --kubeconfig and --context flags. They
-// apply to every command that reads from the api-server.
-var kubeconfigFlags struct {
+// kubeconfigOptions holds the global --kubeconfig and --context flags. They
+// apply to every command that reads from the api-server. One instance per
+// command tree (see buildRootCmd): a package-level variable would be shared
+// by the commands tests build in parallel.
+type kubeconfigOptions struct {
 	path    string
 	context string
 }
 
 // restConfig builds the client config from the kubeconfig (--kubeconfig,
 // $KUBECONFIG or ~/.kube/config) and the selected context (--context or the
-// current-context). If announce is set, it prints the context it uses to
-// stderr, so reading the wrong cluster does not happen silently.
-func restConfig(announce bool) (*rest.Config, error) {
-	kubeconfig := kubeClientConfig()
+// current-context). A nil kc means no flags were given. If announce is set,
+// it prints the context it uses to stderr, so reading the wrong cluster does
+// not happen silently.
+func restConfig(kc *kubeconfigOptions, announce bool) (*rest.Config, error) {
+	if kc == nil {
+		kc = &kubeconfigOptions{}
+	}
+
+	kubeconfig := kubeClientConfig(kc)
 
 	config, err := kubeconfig.ClientConfig()
 	if err != nil {
@@ -450,7 +461,7 @@ func restConfig(announce bool) (*rest.Config, error) {
 	}
 
 	if announce {
-		announceContext(kubeconfig, config.Host)
+		announceContext(kc.context, kubeconfig, config.Host)
 	}
 
 	return config, nil
@@ -458,17 +469,21 @@ func restConfig(announce bool) (*rest.Config, error) {
 
 // kubeClientConfig reads the kubeconfig (--kubeconfig, $KUBECONFIG or
 // ~/.kube/config) with the selected context (--context or current-context).
-func kubeClientConfig() clientcmd.ClientConfig { //nolint:ireturn // clientcmd only offers the interface
+// A nil kc means no flags were given.
+func kubeClientConfig(kc *kubeconfigOptions) clientcmd.ClientConfig { //nolint:ireturn // clientcmd only offers the interface
+	if kc == nil {
+		kc = &kubeconfigOptions{}
+	}
+
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
-	loadingRules.ExplicitPath = kubeconfigFlags.path
-	configOverrides := &clientcmd.ConfigOverrides{CurrentContext: kubeconfigFlags.context}
+	loadingRules.ExplicitPath = kc.path
+	configOverrides := &clientcmd.ConfigOverrides{CurrentContext: kc.context}
 
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, configOverrides)
 }
 
 // announceContext prints the context and api-server dumpall reads from.
-func announceContext(kubeconfig clientcmd.ClientConfig, host string) {
-	contextName := kubeconfigFlags.context
+func announceContext(contextName string, kubeconfig clientcmd.ClientConfig, host string) {
 	if contextName == "" {
 		raw, err := kubeconfig.RawConfig()
 		if err == nil {
@@ -507,7 +522,7 @@ func runDump(opts *options) error {
 		return readYAMLFrom(opts.readYamlFrom, opts)
 	}
 
-	config, err := restConfig(!opts.quiet || opts.announceContext)
+	config, err := restConfig(opts.kubeconfig, !opts.quiet || opts.announceContext)
 	if err != nil {
 		return err
 	}
@@ -567,10 +582,13 @@ type diffOpts struct {
 	skipOwned            bool
 	quiet                bool
 	noCommonIgnoreConfig bool
+	// kubeconfig holds the persistent --kubeconfig and --context flags of
+	// the root command. Nil means defaults.
+	kubeconfig *kubeconfigOptions
 }
 
-func buildDiffCmd() *cobra.Command {
-	var d diffOpts
+func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
+	d := diffOpts{kubeconfig: kubeconfig}
 
 	cmd := &cobra.Command{
 		Use:          "diff <local-dump-dir>",
@@ -693,6 +711,7 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 			quiet:                 d.quiet,
 			overwriteOutdir:       true,
 			announceContext:       true,
+			kubeconfig:            d.kubeconfig,
 		}
 	}
 
@@ -1733,7 +1752,7 @@ type topChurnEntry struct {
 	RatePerHour float64
 }
 
-func buildTopChurnCmd() *cobra.Command {
+func buildTopChurnCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	var (
 		dumpWaitDump  string
 		namespacesCSV string
@@ -1758,7 +1777,7 @@ func buildTopChurnCmd() *cobra.Command {
 					return fmt.Errorf("invalid duration %q: %w", dumpWaitDump, err)
 				}
 
-				return runTopChurnWithDumps(wait, namespacesCSV, kindFilterCSV, removeDumps)
+				return runTopChurnWithDumps(kubeconfig, wait, namespacesCSV, kindFilterCSV, removeDumps)
 			}
 
 			if len(args) != 2 {
@@ -1778,7 +1797,7 @@ func buildTopChurnCmd() *cobra.Command {
 	return cmd
 }
 
-func runTopChurnWithDumps(wait time.Duration, namespacesCSV, kindFilterCSV string, removeDumps bool) error {
+func runTopChurnWithDumps(kubeconfig *kubeconfigOptions, wait time.Duration, namespacesCSV, kindFilterCSV string, removeDumps bool) error {
 	dirA, err := os.MkdirTemp("", "dumpall-churn-a-*")
 	if err != nil {
 		return fmt.Errorf("failed to create temp dir: %w", err)
@@ -1801,6 +1820,7 @@ func runTopChurnWithDumps(wait time.Duration, namespacesCSV, kindFilterCSV strin
 			kindFilterCSV:   kindFilterCSV,
 			quiet:           true,
 			overwriteOutdir: true,
+			kubeconfig:      kubeconfig,
 		}
 	}
 

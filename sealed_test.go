@@ -58,7 +58,7 @@ func sealableSecret(value, resourceVersion string) map[string]any {
 func testSealer(t *testing.T, certFile string) *sealer {
 	t.Helper()
 
-	s, err := loadSealer(certFile, "")
+	s, err := loadSealer(certFile, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,7 @@ func TestLoadSealer_URL(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	fromURL, err := loadSealer(srv.URL+"/v1/cert.pem", "")
+	fromURL, err := loadSealer(srv.URL+"/v1/cert.pem", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
