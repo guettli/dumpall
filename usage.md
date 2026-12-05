@@ -226,18 +226,19 @@ dumpall diff <local-dump-dir> [flags]
 ### Command Flags
 
 ```text
-  -s, --dump-secrets                Include secret values in comparison
-      --exclude-namespaces string   Comma-separated list of namespace globs to exclude
-  -h, --help                        help for diff
-      --ignore-config file          Path to a YAML file with ignore rules
-      --kind string                 Comma-separated list of kind globs to compare (e.g. 'ConfigMap,Secret')
-  -x, --name-regex string           Only compare resources where metadata.name matches this regex
-  -n, --namespaces string           Comma-separated list of namespaces to compare
-      --no-common-ignore-config     Disable the embedded common ignore config (compare raw resources)
-  -q, --quiet                       Suppress progress output (default true)
-      --read-yaml-from string       Deprecated, use kubenorm diff. Read YAML from file/dir (source A) instead of connecting to cluster
-      --skip-name-glob string       Skip resources where metadata.name matches this glob
-  -O, --skip-owned                  Skip resources with a controlling owner reference
+  -s, --dump-secrets                 Include secret values in comparison
+      --exclude-namespaces string    Comma-separated list of namespace globs to exclude
+  -h, --help                         help for diff
+      --ignore-config file           Path to a YAML file with ignore rules
+      --kind string                  Comma-separated list of kind globs to compare (e.g. 'ConfigMap,Secret')
+  -x, --name-regex string            Only compare resources where metadata.name matches this regex
+  -n, --namespaces string            Comma-separated list of namespaces to compare
+      --no-common-ignore-config      Disable the embedded common ignore config (compare raw resources)
+  -q, --quiet                        Suppress progress output (default true)
+      --read-yaml-from string        Deprecated, use kubenorm diff. Read YAML from file/dir (source A) instead of connecting to cluster
+      --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML: 'kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml'), to compare the values of SealedSecrets written by --sealed-secrets-cert. Needed with --dump-secrets (-s)
+      --skip-name-glob string        Skip resources where metadata.name matches this glob
+  -O, --skip-owned                   Skip resources with a controlling owner reference
 ```
 
 ## `dumpall gendocs`

@@ -78,7 +78,7 @@ To reduce accidental leaks, with `--dump-secrets` dumpall:
   can read them (this includes missing parent directories of `--out-dir`).
 - removes the `kubectl.kubernetes.io/last-applied-configuration` annotation
   of Secrets: `kubectl apply` stores the whole manifest there, values included.
-- warns if the output directory is inside a git worktree (unless the secrets are encrypted).
+- warns if the output directory is inside a git worktree (unless the secrets are encrypted or sealed).
 
 `dumpall diff --dump-secrets` prints changed secret values in the diff (it
 warns about that), so don't use it where the output gets logged. Its
@@ -113,13 +113,58 @@ dumpall -s --sops-age-recipient age1... --clean-out-dir -o out
 - Several recipients: repeat the flag or separate them with commas. A recipient
   can be an X25519 key (`age1...`), a post-quantum key (`age1pq1...`) or an SSH
   public key.
-- `dumpall diff -s out` decrypts the dump in memory. It reads the age keys
+- `dumpall diff -s out` decrypts the dump into a temporary directory (0700,
+  removed afterwards, also on Ctrl-C). It reads the age keys
   like the sops CLI (`SOPS_AGE_KEY_FILE`, `SOPS_AGE_KEY`,
   `~/.config/sops/age/keys.txt`, ...). Without `-s`, the encrypted values are
   ignored like plaintext ones.
 
 The encryption uses [minisops](https://github.com/guettli/minisops), the SOPS
 code for age without the cloud SDKs of the SOPS module.
+
+### Sealed secrets
+
+With `--sealed-secrets-cert` (or `--sealed-secrets-controller`), dumpall writes
+each Secret as a [SealedSecret](https://github.com/bitnami-labs/sealed-secrets).
+The dump can be applied as it is: `kubectl apply -f out/` (or any GitOps tool),
+and the controller creates the Secrets. Plaintext never touches the disk.
+
+```terminal
+kubeseal --fetch-cert > cert.pem               # or a URL, like kubeseal --cert
+
+dumpall -s --sealed-secrets-cert cert.pem --clean-out-dir -o out
+dumpall -s --sealed-secrets-controller kube-system/sealed-secrets-controller --clean-out-dir -o out
+```
+
+- Sealing is done by the kubeseal library: the files are the same as
+  `kubeseal -o yaml` writes. The scope is strict (bound to namespace and
+  name) unless the Secret has a scope annotation.
+- The SealedSecret replaces the Secret at its path (`out/NS/Secret/NAME.yaml`).
+  Name, labels and annotations stay readable in `spec.template`.
+- Secrets that the controller created from a SealedSecret are skipped: the
+  SealedSecret is their source and is dumped as it is
+  (`out/NS/bitnami.com_SealedSecret/`). Such a Secret is recognized by its
+  owner reference or by a SealedSecret of the same namespace and name (patch
+  mode). If filters (`--kind`, `--name-regex`, ignore config) leave out the
+  SealedSecret, the Secret is missing from the dump.
+- With `--clean-out-dir`, unchanged Secrets keep their sealed file (same `uid`,
+  `resourceVersion`, metadata and certificate), so git only shows real
+  changes.
+- Only the controller with the private key can unseal. Back up the key
+  (`kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml`)
+  in a safe place, apart from the dump: the dump contains the key Secrets
+  too, but sealed with themselves (dumpall warns). To restore a lost cluster,
+  apply the key Secrets before installing the controller. The controller
+  renews its key every 30 days by default; back up the new key, too.
+- `dumpall diff -s --sealed-secrets-key key.yaml out` unseals the dump into
+  a temporary directory (0700, removed afterwards, also on Ctrl-C; the key file: PEM or the key Secrets as YAML, like
+  `kubeseal --recovery-unseal --recovery-private-key`). Without `-s`, no key
+  is needed.
+
+SOPS or Sealed Secrets? Sealed Secrets: plain `kubectl apply`, no key where
+you apply, but one key per cluster, held by its controller. SOPS: one or more
+age keys of your own, works without a controller and for any cluster, but
+applying needs a decryption step (`sops decrypt`, Flux).
 
 To dump only specific namespaces, use `--namespaces` (or `-n`) with a comma-separated list, for example `--namespaces kube-system,default`.
 
@@ -203,27 +248,29 @@ Available Commands:
   version                   Print the version
 
 Flags:
-      --clean-out-dir                     Remove out-dir before dumping (only if it contains nothing but *.yaml files)
-      --comment string                    Additional comment line to add at the top of each output YAML file
-      --context string                    The kubeconfig context to use (default: current-context)
-  -m, --dump-managed-fields               Dump managed fields (disabled by default)
-  -s, --dump-secrets                      Dump secrets (disabled by default)
-      --exclude-namespaces string         Comma-separated list of namespace globs to fully exclude (e.g. 'foo-*,test-*'). Drops the Namespace object plus all resources inside; uses fieldSelector to skip those namespaces api-server-side
-  -h, --help                              help for dumpall
-      --ignore-config file                Path to a YAML file with ignore rules
-      --ignore-config-use-common          Use the embedded common ignore config
-      --kind string                       Comma-separated list of kind globs to dump (e.g. 'ConfigMap,Secret,Cluster*')
-      --kubeconfig string                 Path to the kubeconfig file (default: $KUBECONFIG or ~/.kube/config)
-  -x, --name-regex string                 Only dump resources where metadata.name matches this regex
-  -n, --namespaces string                 Comma-separated list of namespaces to dump
-  -o, --out-dir dir                       Output directory (must not exist) (default out)
-  -q, --quiet                             Quiet, suppress output
-      --read-resource-names-from path     Read resource identifiers (kind/namespace/name) from a YAML file or directory and dump only those resources. Useful to dump a specific subset of cluster resources from the api-server.
-      --read-yaml-from path               Deprecated, use kubenorm norm. Read YAML manifests from a file or directory instead of connecting to the api-server.
-      --secrets-as-stringdata             With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data (default true)
-      --skip-name-glob string             Skip resources where metadata.name matches this glob (e.g. 'foo-*' skips names starting with 'foo-')
-  -O, --skip-owned                        Skip resources that have a controlling owner reference (e.g., Pods owned by a ReplicaSet) or that Kubernetes autogenerates from other resources (e.g., aggregated ClusterRoles)
-      --sops-age-recipient sops decrypt   With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). sops decrypt reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes
+      --clean-out-dir                      Remove out-dir before dumping (only if it contains nothing but *.yaml files)
+      --comment string                     Additional comment line to add at the top of each output YAML file
+      --context string                     The kubeconfig context to use (default: current-context)
+  -m, --dump-managed-fields                Dump managed fields (disabled by default)
+  -s, --dump-secrets                       Dump secrets (disabled by default)
+      --exclude-namespaces string          Comma-separated list of namespace globs to fully exclude (e.g. 'foo-*,test-*'). Drops the Namespace object plus all resources inside; uses fieldSelector to skip those namespaces api-server-side
+  -h, --help                               help for dumpall
+      --ignore-config file                 Path to a YAML file with ignore rules
+      --ignore-config-use-common           Use the embedded common ignore config
+      --kind string                        Comma-separated list of kind globs to dump (e.g. 'ConfigMap,Secret,Cluster*')
+      --kubeconfig string                  Path to the kubeconfig file (default: $KUBECONFIG or ~/.kube/config)
+  -x, --name-regex string                  Only dump resources where metadata.name matches this regex
+  -n, --namespaces string                  Comma-separated list of namespaces to dump
+  -o, --out-dir dir                        Output directory (must not exist) (default out)
+  -q, --quiet                              Quiet, suppress output
+      --read-resource-names-from path      Read resource identifiers (kind/namespace/name) from a YAML file or directory and dump only those resources. Useful to dump a specific subset of cluster resources from the api-server.
+      --read-yaml-from path                Deprecated, use kubenorm norm. Read YAML manifests from a file or directory instead of connecting to the api-server.
+      --sealed-secrets-cert string         With --dump-secrets (-s): write Secrets as SealedSecrets (https://github.com/bitnami-labs/sealed-secrets), sealed with this certificate (file or URL, like kubeseal --cert). 'kubectl apply' works directly, the controller creates the Secrets. Secrets created by a SealedSecret are skipped (the SealedSecret is their source). With --clean-out-dir, unchanged Secrets keep their sealed file
+      --sealed-secrets-controller string   Like --sealed-secrets-cert, but fetch the certificate from the controller through the api-server (namespace/name, e.g. kube-system/sealed-secrets-controller)
+      --secrets-as-stringdata              With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data (default true)
+      --skip-name-glob string              Skip resources where metadata.name matches this glob (e.g. 'foo-*' skips names starting with 'foo-')
+  -O, --skip-owned                         Skip resources that have a controlling owner reference (e.g., Pods owned by a ReplicaSet) or that Kubernetes autogenerates from other resources (e.g., aggregated ClusterRoles)
+      --sops-age-recipient sops decrypt    With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). sops decrypt reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes
 
 Use "dumpall [command] --help" for more information about a command.
 ```

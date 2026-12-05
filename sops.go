@@ -81,10 +81,21 @@ func maskSopsRandom(b []byte) []byte {
 	return b
 }
 
+// maskRandom masks what differs on every SOPS encryption or sealing.
+func maskRandom(b []byte) []byte {
+	return maskSealedRandom(maskSopsRandom(b))
+}
+
+// dirName is the name of the directory a file is in ("Secret" for
+// ns/Secret/name.yaml).
+func dirName(path string) string {
+	return filepath.Base(filepath.Dir(path))
+}
+
 // reuseEncryptedSecret returns the file of the previous dump if it holds the
-// same Secret: equal header (uid and resourceVersion) and equal plaintext
-// parts (metadata, recipients, which values exist and their types). SOPS
-// output is random, so without this every dump would change every Secret
+// same Secret: equal header (uid and resourceVersion, the certificate for
+// Sealed Secrets) and equal plaintext parts (metadata, recipients, which
+// values exist and their types). SOPS and Sealed Secrets output is random, so without this every dump would change every Secret
 // file in git. Only for objects read from the api-server: there the
 // resourceVersion changes with every update. In files (--read-yaml-from)
 // values can change while uid and resourceVersion stay.
@@ -93,14 +104,14 @@ func reuseEncryptedSecret(old, enc []byte, versionHeader string) []byte {
 		return enc
 	}
 
-	if !bytes.Equal(maskSopsRandom(old), maskSopsRandom(enc)) {
+	if !bytes.Equal(maskRandom(old), maskRandom(enc)) {
 		return enc
 	}
 
 	return old
 }
 
-// readPreviousSecrets reads the encrypted Secrets of an existing dump (before
+// readPreviousSecrets reads the encrypted (SOPS) or sealed Secrets of an existing dump (before
 // --clean-out-dir removes it), keyed by the path relative to dir.
 func readPreviousSecrets(dir string) (map[string][]byte, error) {
 	previous := map[string][]byte{}
@@ -111,7 +122,7 @@ func readPreviousSecrets(dir string) (map[string][]byte, error) {
 		}
 
 		// Regular files only: no symlinks out of the dump.
-		if !d.Type().IsRegular() || filepath.Base(filepath.Dir(path)) != kindSecret {
+		if !d.Type().IsRegular() || dirName(path) != kindSecret {
 			return nil
 		}
 
@@ -120,7 +131,7 @@ func readPreviousSecrets(dir string) (map[string][]byte, error) {
 			return fmt.Errorf("reading %s: %w", path, err)
 		}
 
-		if !isSopsEncrypted(b) {
+		if !isSopsEncrypted(b) && !isDumpallSealed(path, b) {
 			return nil
 		}
 
@@ -159,13 +170,16 @@ func redactDecryptError(err error) string {
 // sopsTopLevelBlock is the "sops:" metadata block, which sops writes last.
 var sopsTopLevelBlock = regexp.MustCompile(`(?m)^sops:\s*\n(?:[ \t].*(?:\n|$)|\s*\n)*`)
 
-// decryptSopsFiles prepares a local dump for reading: if it contains SOPS
-// encrypted files, it copies the dump to a temp dir (0700, removed by the
-// returned cleanup, also on Ctrl-C). With dumpSecrets the files are
-// decrypted (age identities from SOPS_AGE_KEY_FILE, SOPS_AGE_KEY, ... like
-// the sops CLI). Without, only the sops metadata is dropped: the values are
-// redacted anyway.
-func decryptSopsFiles(path string, dumpSecrets bool) (string, func(), error) {
+// decryptDumpFiles prepares a local dump for reading: if it contains SOPS
+// encrypted files or SealedSecrets written by dumpall, it copies the dump to
+// a temp dir (0700, removed by the returned cleanup, also on Ctrl-C).
+//
+// With dumpSecrets the files are decrypted: SOPS with the age identities
+// from SOPS_AGE_KEY_FILE, SOPS_AGE_KEY, ... like the sops CLI, SealedSecrets
+// with sealedKeys (the controller's private keys). Without, the sops
+// metadata is dropped and SealedSecrets become Secrets with their keys: the
+// values are redacted anyway.
+func decryptDumpFiles(path string, dumpSecrets bool, sealedKeys []string) (string, func(), error) {
 	noop := func() {}
 
 	var encrypted []string
@@ -176,7 +190,7 @@ func decryptSopsFiles(path string, dumpSecrets bool) (string, func(), error) {
 			return fmt.Errorf("reading %s: %w", p, err)
 		}
 
-		if isSopsEncrypted(b) {
+		if isSopsEncrypted(b) || isDumpallSealed(p, b) {
 			encrypted = append(encrypted, p)
 		}
 
@@ -208,7 +222,7 @@ func decryptSopsFiles(path string, dumpSecrets bool) (string, func(), error) {
 	}
 
 	err = walkDumpFiles(path, func(p string) error {
-		return copyDecrypted(root, p, tmp, dumpSecrets)
+		return copyDecrypted(root, p, tmp, dumpSecrets, sealedKeys)
 	})
 	if err != nil {
 		remove()
@@ -252,7 +266,7 @@ func walkDumpFiles(path string, fn func(string) error) error {
 	})
 }
 
-func copyDecrypted(root, src, tmp string, dumpSecrets bool) error {
+func copyDecrypted(root, src, tmp string, dumpSecrets bool, sealedKeys []string) error {
 	// Ctrl-C removes the temp dir: hold the gate, so a removed dir is not
 	// created again with a decrypted file in it.
 	err := beginWrite()
@@ -267,15 +281,9 @@ func copyDecrypted(root, src, tmp string, dumpSecrets bool) error {
 		return fmt.Errorf("reading %s: %w", src, err)
 	}
 
-	if isSopsEncrypted(b) {
-		if dumpSecrets {
-			b, err = minisops.DecryptYAML(b)
-			if err != nil {
-				return fmt.Errorf("sops decrypt %s (age identities are read like the sops CLI does, e.g. SOPS_AGE_KEY_FILE): %s", src, redactDecryptError(err))
-			}
-		} else {
-			b = sopsTopLevelBlock.ReplaceAll(b, nil)
-		}
+	b, err = decryptFile(src, b, dumpSecrets, sealedKeys)
+	if err != nil {
+		return err
 	}
 
 	rel, err := filepath.Rel(root, src)
@@ -296,4 +304,40 @@ func copyDecrypted(root, src, tmp string, dumpSecrets bool) error {
 	}
 
 	return nil
+}
+
+func decryptFile(src string, b []byte, dumpSecrets bool, sealedKeys []string) ([]byte, error) {
+	var err error
+
+	switch {
+	case isDumpallSealed(src, b):
+		if !dumpSecrets {
+			b, err = redactedSecretFromSealed(b)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", src, err)
+			}
+
+			return b, nil
+		}
+
+		if len(sealedKeys) == 0 {
+			return nil, fmt.Errorf("%s is a SealedSecret: reading its values needs %s", src, sealedSecretsKeyHelp)
+		}
+
+		b, err = unsealToSecret(b, sealedKeys)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", src, err)
+		}
+	case isSopsEncrypted(b):
+		if dumpSecrets {
+			b, err = minisops.DecryptYAML(b)
+			if err != nil {
+				return nil, fmt.Errorf("sops decrypt %s (age identities are read like the sops CLI does, e.g. SOPS_AGE_KEY_FILE): %s", src, redactDecryptError(err)) //nolint:err113 // the cause is redacted on purpose
+			}
+		} else {
+			b = sopsTopLevelBlock.ReplaceAll(b, nil)
+		}
+	}
+
+	return b, nil
 }
