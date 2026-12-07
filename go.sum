@@ -78,8 +78,8 @@ github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510 h1:El6M4kTTCOh6aBiKaU
 github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510/go.mod h1:pupxD2MaaD3pAXIBCelhxNneeOaAeabZDe5s4K6zSpQ=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
-github.com/guettli/kubenorm v1.50.0 h1:UmwtJhPD9fBS0vhI5P8WpmVc7BruGzvPyoMqAcb8Fyw=
-github.com/guettli/kubenorm v1.50.0/go.mod h1:y345AspK0UbprzDx8kUKkuErvAuwfDUAfnn4xiDpCWg=
+github.com/guettli/kubenorm v1.51.0 h1:Ov/XHsFKQrLdDUS+qMJZsVUwTmrqvSbiw7ZI9jx+Nu0=
+github.com/guettli/kubenorm v1.51.0/go.mod h1:y345AspK0UbprzDx8kUKkuErvAuwfDUAfnn4xiDpCWg=
 github.com/guettli/minisops v0.2.0 h1:MsBIde7WPr3p01oVRYyYu1ejtxf8q3O5Bb+PbPq0Dgo=
 github.com/guettli/minisops v0.2.0/go.mod h1:KGEgxqfLJ8D0LLwOA+znWS+UwoI2DcFMd/ZKrOll5/U=
 github.com/hexops/gotextdiff v1.0.3 h1:gitA9+qJrrTCsiCl7+kh75nPqQt1cx4ZkudSTLoUqJM=
