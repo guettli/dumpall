@@ -69,7 +69,7 @@ require (
 	filippo.io/age v1.3.1
 	github.com/bitnami/sealed-secrets v0.41.2
 	github.com/gavv/cobradoc v1.3.2
-	github.com/guettli/kubenorm v1.46.0
+	github.com/guettli/kubenorm v1.50.0
 	github.com/guettli/minisops v0.2.0
 	github.com/hexops/gotextdiff v1.0.3
 	github.com/spf13/cobra v1.10.2
