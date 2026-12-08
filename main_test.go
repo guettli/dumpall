@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -513,7 +514,7 @@ func TestShouldProcessItem_SkipOwned(t *testing.T) {
 				},
 			},
 			skipOwned: true,
-			want:      true,
+			want:      false,
 		},
 		{
 			name: "owner reference without controller field, skipOwned on",
@@ -526,7 +527,7 @@ func TestShouldProcessItem_SkipOwned(t *testing.T) {
 				},
 			},
 			skipOwned: true,
-			want:      true,
+			want:      false,
 		},
 		{
 			name: "controlling owner reference, skipOwned on",
@@ -1230,5 +1231,48 @@ func TestListable(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("listable(%v) = %v, want %v", tc.verbs, got, tc.want)
 		}
+	}
+}
+
+func TestNamespacePatternMatches(t *testing.T) {
+	t.Parallel()
+
+	existing := map[string]struct{}{"demo": {}, "team-a": {}}
+
+	for pattern, want := range map[string]bool{
+		"demo":     true,
+		"team-*":   true,
+		"_cluster": true,
+		"_*":       true,
+		"other":    false,
+		"prod-*":   false,
+	} {
+		if got := namespacePatternMatches(pattern, existing); got != want {
+			t.Errorf("%q: got %v, want %v", pattern, got, want)
+		}
+	}
+}
+
+func TestReadYAMLFrom_UnmatchedNamespaces(t *testing.T) {
+	t.Parallel()
+
+	inputDir := t.TempDir()
+	outputDir := filepath.Join(t.TempDir(), "out")
+
+	err := os.WriteFile(filepath.Join(inputDir, "cm.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: demo\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := finalizedOpts(t, &options{outputDir: outputDir, quiet: true, namespacesCSV: "demo,typo,_cluster"})
+	opts.deferNamespaceWarning = true
+
+	err = readYAMLFrom(inputDir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []string{"typo", "_cluster"}; !slices.Equal(opts.unmatchedNamespaces, want) {
+		t.Fatalf("got %v, want %v", opts.unmatchedNamespaces, want)
 	}
 }

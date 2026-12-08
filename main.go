@@ -117,6 +117,12 @@ type options struct {
 	fileName              string
 	dir                   string
 	namespaceFilter       []string
+	// unmatchedNamespaces are the --namespaces entries that matched no
+	// resource read by readYAMLFrom.
+	unmatchedNamespaces []string
+	// deferNamespaceWarning: the caller warns about unmatchedNamespaces
+	// (diff: only entries that match on neither side).
+	deferNamespaceWarning bool
 	kindFilter            []string
 	// normCfg holds the rules from the common config, --ignore-config,
 	// --skip-name-glob and --exclude-namespaces (see finalizeOpts).
@@ -285,10 +291,10 @@ use kubenorm directly.`,
 	rootCmd.Flags().BoolVar(&opts.cleanOutDir, "clean-out-dir", false, "Remove out-dir before dumping (only if it contains nothing but *.yaml files)")
 	rootCmd.Flags().BoolVarP(&opts.cleanOutDir, "remove-out-dir", "r", false, "")
 	_ = rootCmd.Flags().MarkHidden("remove-out-dir")
-	rootCmd.Flags().BoolVarP(&opts.skipOwned, "skip-owned", "O", false, "Skip resources that have a controlling owner reference (e.g., Pods owned by a ReplicaSet) or that Kubernetes autogenerates from other resources (e.g., aggregated ClusterRoles)")
+	rootCmd.Flags().BoolVarP(&opts.skipOwned, "skip-owned", "O", false, "Skip resources that have an owner reference, controlling or not (e.g., Pods owned by a ReplicaSet, RoleBindings of a Strimzi Kafka), or that Kubernetes autogenerates from other resources (e.g., aggregated ClusterRoles)")
 	rootCmd.Flags().BoolVar(&opts.ignoreConfigUseCommon, "ignore-config-use-common", false, "Use the embedded common ignore config")
 	rootCmd.Flags().Var((*fileValue)(&opts.ignoreConfigFile), "ignore-config", "Path to a YAML file with ignore rules")
-	rootCmd.Flags().StringVarP(&opts.namespacesCSV, "namespaces", "n", "", "Comma-separated list of namespaces to dump")
+	rootCmd.Flags().StringVarP(&opts.namespacesCSV, "namespaces", "n", "", "Comma-separated list of namespaces (or globs) to dump; _cluster selects cluster-scoped resources")
 	rootCmd.Flags().StringVar(&opts.kindFilterCSV, "kind", "", "Comma-separated list of kind globs to dump (e.g. 'ConfigMap,Secret,Cluster*')")
 	rootCmd.Flags().StringVarP(&opts.nameRegex, "name-regex", "x", "", "Only dump resources where metadata.name matches this regex")
 	rootCmd.Flags().StringVar(&opts.skipNameGlob, "skip-name-glob", "", "Skip resources where metadata.name matches this glob (e.g. 'foo-*' skips names starting with 'foo-')")
@@ -606,7 +612,7 @@ func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&d.readYamlFrom, "read-yaml-from", "", "Deprecated, use kubenorm diff. Read YAML from file/dir (source A) instead of connecting to cluster")
-	cmd.Flags().StringVarP(&d.namespacesCSV, "namespaces", "n", "", "Comma-separated list of namespaces to compare")
+	cmd.Flags().StringVarP(&d.namespacesCSV, "namespaces", "n", "", "Comma-separated list of namespaces (or globs) to compare; _cluster selects cluster-scoped resources")
 	cmd.Flags().StringVar(&d.kindFilterCSV, "kind", "", "Comma-separated list of kind globs to compare (e.g. 'ConfigMap,Secret')")
 	cmd.Flags().StringVarP(&d.nameRegex, "name-regex", "x", "", "Only compare resources where metadata.name matches this regex")
 	cmd.Flags().StringVar(&d.skipNameGlob, "skip-name-glob", "", "Skip resources where metadata.name matches this glob")
@@ -614,7 +620,7 @@ func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	cmd.Flags().Var((*fileValue)(&d.ignoreConfigFile), "ignore-config", "Path to a YAML file with ignore rules")
 	cmd.Flags().BoolVar(&d.noCommonIgnoreConfig, "no-common-ignore-config", false, "Disable the embedded common ignore config (compare raw resources)")
 	cmd.Flags().BoolVarP(&d.dumpSecrets, "dump-secrets", "s", false, "Include secret values in comparison")
-	cmd.Flags().BoolVarP(&d.skipOwned, "skip-owned", "O", false, "Skip resources with a controlling owner reference")
+	cmd.Flags().BoolVarP(&d.skipOwned, "skip-owned", "O", false, "Skip resources with an owner reference (controlling or not)")
 	cmd.Flags().StringSliceVar(&d.sealedKeys, "sealed-secrets-key", nil, sealedKeyFlagHelp)
 	cmd.Flags().BoolVarP(&d.quiet, "quiet", "q", true, "Suppress progress output")
 
@@ -633,7 +639,7 @@ func runDiff(args []string) error {
 	var d diffOpts
 
 	fs.StringVar(&d.readYamlFrom, "read-yaml-from", "", "Read YAML from file/dir (source A) instead of connecting to cluster")
-	fs.StringVarP(&d.namespacesCSV, "namespaces", "n", "", "Comma-separated list of namespaces to compare")
+	fs.StringVarP(&d.namespacesCSV, "namespaces", "n", "", "Comma-separated list of namespaces (or globs) to compare; _cluster selects cluster-scoped resources")
 	fs.StringVar(&d.kindFilterCSV, "kind", "", "Comma-separated list of kind globs to compare (e.g. 'ConfigMap,Secret')")
 	fs.StringVarP(&d.nameRegex, "name-regex", "x", "", "Only compare resources where metadata.name matches this regex")
 	fs.StringVar(&d.skipNameGlob, "skip-name-glob", "", "Skip resources where metadata.name matches this glob")
@@ -641,7 +647,7 @@ func runDiff(args []string) error {
 	fs.Var((*fileValue)(&d.ignoreConfigFile), "ignore-config", "Path to a YAML file with ignore rules")
 	fs.BoolVar(&d.noCommonIgnoreConfig, "no-common-ignore-config", false, "Disable the embedded common ignore config (compare raw resources)")
 	fs.BoolVarP(&d.dumpSecrets, "dump-secrets", "s", false, "Include secret values in comparison")
-	fs.BoolVarP(&d.skipOwned, "skip-owned", "O", false, "Skip resources with a controlling owner reference")
+	fs.BoolVarP(&d.skipOwned, "skip-owned", "O", false, "Skip resources with an owner reference (controlling or not)")
 	fs.StringSliceVar(&d.sealedKeys, "sealed-secrets-key", nil, sealedKeyFlagHelp)
 	fs.BoolVarP(&d.quiet, "quiet", "q", true, "Suppress progress output")
 
@@ -719,6 +725,7 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	}
 
 	optsA := buildOpts(tempA, d.readYamlFrom)
+	optsA.deferNamespaceWarning = true
 
 	err = finalizeOpts(optsA)
 	if err != nil {
@@ -731,6 +738,7 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	}
 
 	optsB := buildOpts(tempB, localDumpDir)
+	optsB.deferNamespaceWarning = true
 	// Without --dump-secrets the cluster side has no Secrets at all.
 	optsB.skipSecrets = d.readYamlFrom == "" && !d.dumpSecrets
 
@@ -742,6 +750,20 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	err = runDump(optsB)
 	if err != nil {
 		return fmt.Errorf("normalizing %s: %w", localDumpDir, err)
+	}
+
+	// The cluster side checked --namespaces already; with two dump
+	// directories warn about entries that match on neither side.
+	if optsA.readYamlFrom != "" {
+		var unmatched []string
+
+		for _, pattern := range optsA.unmatchedNamespaces {
+			if slices.Contains(optsB.unmatchedNamespaces, pattern) {
+				unmatched = append(unmatched, pattern)
+			}
+		}
+
+		warnUnmatchedNamespaces(unmatched)
 	}
 
 	return compareDirs(tempA, labelA, tempB, localDumpDir, strings.TrimSpace(d.readYamlFrom))
@@ -776,7 +798,7 @@ func buildCheckNormalizedCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVarP(&c.namespacesCSV, "namespaces", "n", "", "Comma-separated list of namespaces to filter")
+	cmd.Flags().StringVarP(&c.namespacesCSV, "namespaces", "n", "", "Comma-separated list of namespaces (or globs) to filter; _cluster selects cluster-scoped resources")
 	cmd.Flags().StringVar(&c.kindFilterCSV, "kind", "", "Comma-separated list of kind globs to filter (e.g. 'ConfigMap,Secret')")
 	cmd.Flags().StringVarP(&c.nameRegex, "name-regex", "x", "", "Only check resources where metadata.name matches this regex")
 	cmd.Flags().StringVar(&c.skipNameGlob, "skip-name-glob", "", "Skip resources where metadata.name matches this glob")
@@ -784,7 +806,7 @@ func buildCheckNormalizedCmd() *cobra.Command {
 	cmd.Flags().Var((*fileValue)(&c.ignoreConfigFile), "ignore-config", "Path to a YAML file with additional ignore rules")
 	cmd.Flags().BoolVar(&c.noCommonIgnoreConfig, "no-common-ignore-config", false, "Disable the embedded common ignore config")
 	cmd.Flags().BoolVarP(&c.dumpSecrets, "dump-secrets", "s", false, "Include secret values")
-	cmd.Flags().BoolVarP(&c.skipOwned, "skip-owned", "O", false, "Skip resources with a controlling owner reference")
+	cmd.Flags().BoolVarP(&c.skipOwned, "skip-owned", "O", false, "Skip resources with an owner reference (controlling or not)")
 	cmd.Flags().BoolVarP(&c.quiet, "quiet", "q", true, "Suppress progress output")
 
 	return cmd
@@ -1049,9 +1071,20 @@ func readYAMLFrom(path string, opts *options) error {
 			(opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1")
 	})
 
-	resources, err = opts.normOptions().Process(resources)
+	input := resources
+	normOpts := opts.normOptions()
+
+	resources, err = normOpts.Process(input)
 	if err != nil {
 		return fmt.Errorf("--read-yaml-from: %w", err)
+	}
+
+	// A dump from the api-server checks --namespaces against the cluster
+	// (validateNamespaceFilter); a dump read from files warns about
+	// entries that match nothing, for example a misspelled namespace.
+	opts.unmatchedNamespaces = normOpts.UnmatchedNamespaces(input)
+	if !opts.deferNamespaceWarning {
+		warnUnmatchedNamespaces(opts.unmatchedNamespaces)
 	}
 
 	writeJobs, events, writerDone, writerCount := startWriteWorkers(opts)
@@ -1172,6 +1205,14 @@ func isYAMLFile(filePath string) bool {
 	}
 }
 
+// warnUnmatchedNamespaces warns about --namespaces entries that match no
+// resource of the input.
+func warnUnmatchedNamespaces(unmatched []string) {
+	for _, pattern := range unmatched {
+		fmt.Fprintf(warnOut, "Warning: --namespaces: %q matches no resource of the input\n", pattern)
+	}
+}
+
 func validateNamespaceFilter(client dynamic.Interface, opts *options) error {
 	if len(opts.namespaceFilter) == 0 {
 		return nil
@@ -1190,17 +1231,38 @@ func validateNamespaceFilter(client dynamic.Interface, opts *options) error {
 	missing := make([]string, 0)
 
 	for _, ns := range opts.namespaceFilter {
-		if _, ok := existing[ns]; !ok {
+		if !namespacePatternMatches(ns, existing) {
 			missing = append(missing, ns)
 		}
 	}
 
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		return fmt.Errorf("--namespaces: namespace(s) not found in cluster: %s", strings.Join(missing, ", "))
+		return fmt.Errorf("--namespaces: no namespace in the cluster matches: %s", strings.Join(missing, ", "))
 	}
 
 	return nil
+}
+
+// namespacePatternMatches reports whether an entry of --namespaces selects
+// something: one that matches _cluster (cluster-scoped resources) always
+// does, others must match an existing namespace.
+func namespacePatternMatches(pattern string, existing map[string]struct{}) bool {
+	if matched, _ := path.Match(pattern, normalize.ClusterNamespace); matched {
+		return true
+	}
+
+	if _, ok := existing[pattern]; ok {
+		return true
+	}
+
+	for name := range existing {
+		if matched, _ := path.Match(pattern, name); matched {
+			return true
+		}
+	}
+
+	return false
 }
 
 func validateKindFilterMatchesResources(kindFilter []string, resourceList []*meta.APIResourceList) error {
@@ -1794,7 +1856,7 @@ func buildTopChurnCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	cmd.Flags().StringVar(&dumpWaitDump, "dump-wait-dump", "", "Take two dumps with a wait between them, then compare (default wait: 7m)")
 	cmd.Flag("dump-wait-dump").NoOptDefVal = "7m"
 	cmd.Flags().BoolVar(&removeDumps, "remove", false, "Remove the dump directories after comparison (for --dump-wait-dump)")
-	cmd.Flags().StringVarP(&namespacesCSV, "namespaces", "n", "", "Comma-separated list of namespaces to dump (for --dump-wait-dump)")
+	cmd.Flags().StringVarP(&namespacesCSV, "namespaces", "n", "", "Comma-separated list of namespaces (or globs) to dump (for --dump-wait-dump); _cluster selects cluster-scoped resources")
 	cmd.Flags().StringVar(&kindFilterCSV, "kind", "", "Comma-separated list of kind globs to dump (for --dump-wait-dump, e.g. 'Deployment,StatefulSet')")
 
 	return cmd
