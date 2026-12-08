@@ -1,0 +1,61 @@
+// Renovate config. Renovate runs self-hosted from guettli/gitops
+// (.github/workflows/renovate.yml, job renovate-dumpall), in a job of its own
+// with an empty command allowlist: no postUpgradeTasks.
+//
+// Own modules (github.com/guettli/kubenorm, minisops): as soon as released,
+// automerged when CI is green. A merge to main releases dumpall, so a kubenorm
+// fix reaches dumpall within about an hour (the workflow runs hourly).
+//
+// Everything else: weekly, grouped, 14 days after a release, no automerge.
+// Coverage: Go modules (go.mod), GitHub Actions (pinned by commit SHA), the
+// mise tools (mise.toml) and the `go run tool@version` pins in prek.toml and
+// scripts/.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["config:recommended", "helpers:pinGitHubActionDigests"],
+  timezone: "Europe/Berlin",
+  schedule: ["before 6am on monday"],
+  minimumReleaseAge: "14 days",
+  prConcurrentLimit: 5,
+  postUpdateOptions: ["gomodTidy"],
+  customManagers: [
+    {
+      // go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 and similar.
+      customType: "regex",
+      managerFilePatterns: ["/^prek\\.toml$/", "/^scripts/.+\\.sh$/"],
+      matchStrings: ["go run (?<depName>[a-z0-9.-]+\\.[a-z]+/[^@\\s]+?)(?:/cmd/[^@\\s]+|/tools/[^@\\s]+)?@(?<currentValue>v[^\\s\"]+)"],
+      datasourceTemplate: "go",
+    },
+  ],
+  packageRules: [
+    {
+      matchManagers: ["gomod"],
+      matchPackageNames: ["golang.org/x/**"],
+      groupName: "golang.org/x",
+    },
+    {
+      matchManagers: ["gomod"],
+      matchPackageNames: ["k8s.io/**", "sigs.k8s.io/**"],
+      groupName: "kubernetes",
+    },
+    {
+      matchManagers: ["github-actions"],
+      groupName: "actions",
+    },
+    {
+      matchManagers: ["mise", "custom.regex"],
+      groupName: "tools",
+    },
+    {
+      // Own modules: no waiting, no schedule, automerge (needs green CI).
+      matchManagers: ["gomod"],
+      matchPackageNames: ["github.com/guettli/**"],
+      groupName: null,
+      schedule: ["at any time"],
+      minimumReleaseAge: null,
+      automerge: true,
+      automergeType: "pr",
+      platformAutomerge: false,
+    },
+  ],
+}
