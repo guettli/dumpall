@@ -117,6 +117,12 @@ type options struct {
 	fileName              string
 	dir                   string
 	namespaceFilter       []string
+	// unmatchedNamespaces are the --namespaces entries that matched no
+	// resource read by readYAMLFrom.
+	unmatchedNamespaces []string
+	// deferNamespaceWarning: the caller warns about unmatchedNamespaces
+	// (diff: only entries that match on neither side).
+	deferNamespaceWarning bool
 	kindFilter            []string
 	// normCfg holds the rules from the common config, --ignore-config,
 	// --skip-name-glob and --exclude-namespaces (see finalizeOpts).
@@ -719,6 +725,7 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	}
 
 	optsA := buildOpts(tempA, d.readYamlFrom)
+	optsA.deferNamespaceWarning = true
 
 	err = finalizeOpts(optsA)
 	if err != nil {
@@ -731,6 +738,7 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	}
 
 	optsB := buildOpts(tempB, localDumpDir)
+	optsB.deferNamespaceWarning = true
 	// Without --dump-secrets the cluster side has no Secrets at all.
 	optsB.skipSecrets = d.readYamlFrom == "" && !d.dumpSecrets
 
@@ -742,6 +750,20 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	err = runDump(optsB)
 	if err != nil {
 		return fmt.Errorf("normalizing %s: %w", localDumpDir, err)
+	}
+
+	// The cluster side checked --namespaces already; with two dump
+	// directories warn about entries that match on neither side.
+	if optsA.readYamlFrom != "" {
+		var unmatched []string
+
+		for _, pattern := range optsA.unmatchedNamespaces {
+			if slices.Contains(optsB.unmatchedNamespaces, pattern) {
+				unmatched = append(unmatched, pattern)
+			}
+		}
+
+		warnUnmatchedNamespaces(unmatched)
 	}
 
 	return compareDirs(tempA, labelA, tempB, localDumpDir, strings.TrimSpace(d.readYamlFrom))
@@ -1049,9 +1071,20 @@ func readYAMLFrom(path string, opts *options) error {
 			(opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1")
 	})
 
-	resources, err = opts.normOptions().Process(resources)
+	input := resources
+	normOpts := opts.normOptions()
+
+	resources, err = normOpts.Process(input)
 	if err != nil {
 		return fmt.Errorf("--read-yaml-from: %w", err)
+	}
+
+	// A dump from the api-server checks --namespaces against the cluster
+	// (validateNamespaceFilter); a dump read from files warns about
+	// entries that match nothing, for example a misspelled namespace.
+	opts.unmatchedNamespaces = normOpts.UnmatchedNamespaces(input)
+	if !opts.deferNamespaceWarning {
+		warnUnmatchedNamespaces(opts.unmatchedNamespaces)
 	}
 
 	writeJobs, events, writerDone, writerCount := startWriteWorkers(opts)
@@ -1172,6 +1205,14 @@ func isYAMLFile(filePath string) bool {
 	}
 }
 
+// warnUnmatchedNamespaces warns about --namespaces entries that match no
+// resource of the input.
+func warnUnmatchedNamespaces(unmatched []string) {
+	for _, pattern := range unmatched {
+		fmt.Fprintf(warnOut, "Warning: --namespaces: %q matches no resource of the input\n", pattern)
+	}
+}
+
 func validateNamespaceFilter(client dynamic.Interface, opts *options) error {
 	if len(opts.namespaceFilter) == 0 {
 		return nil
@@ -1197,17 +1238,17 @@ func validateNamespaceFilter(client dynamic.Interface, opts *options) error {
 
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		return fmt.Errorf("--namespaces: namespace(s) not found in cluster: %s", strings.Join(missing, ", "))
+		return fmt.Errorf("--namespaces: no namespace in the cluster matches: %s", strings.Join(missing, ", "))
 	}
 
 	return nil
 }
 
 // namespacePatternMatches reports whether an entry of --namespaces selects
-// something: _cluster (cluster-scoped resources) always does, a glob must
-// match an existing namespace.
+// something: one that matches _cluster (cluster-scoped resources) always
+// does, others must match an existing namespace.
 func namespacePatternMatches(pattern string, existing map[string]struct{}) bool {
-	if pattern == normalize.ClusterNamespace {
+	if matched, _ := path.Match(pattern, normalize.ClusterNamespace); matched {
 		return true
 	}
 

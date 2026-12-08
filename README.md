@@ -166,7 +166,7 @@ you apply, but one key per cluster, held by its controller. SOPS: one or more
 age keys of your own, works without a controller and for any cluster, but
 applying needs a decryption step (`sops decrypt`, Flux).
 
-To dump only specific namespaces, use `--namespaces` (or `-n`) with a comma-separated list, for example `--namespaces kube-system,default`. Entries may be globs (`'team-*'`), and `_cluster` selects the cluster-scoped resources (including all Namespace objects), like the `_cluster/` directory of the dump: `--namespaces 'demo,_cluster'`. A Namespace object is also selected by its own name. Each entry must match an existing namespace.
+To dump only specific namespaces, use `--namespaces` (or `-n`) with a comma-separated list, for example `--namespaces kube-system,default`. Entries may be globs (`'team-*'`), and `_cluster` selects the cluster-scoped resources (including all Namespace objects), like the `_cluster/` directory of the dump: `--namespaces 'demo,_cluster'`. A Namespace object is also selected by its own name. When dumping from the api-server, each entry must match an existing namespace (or `_cluster`); when reading files (`--read-yaml-from`, `diff`, `check-normalized`), an entry that matches no resource prints a warning.
 
 To dump only resources whose `metadata.name` matches a regex, use `--name-regex` (or `-x`), for example `--name-regex '^kube-apiserver-.*'`.
 
