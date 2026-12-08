@@ -623,6 +623,9 @@ func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 
 // runDiff parses raw flag args and delegates to runDiffCore.
 // Kept for direct test calls (e.g. runDiff([]string{"--read-yaml-from", ...})).
+// It does not parse --kubeconfig/--context: without --read-yaml-from it would
+// read the cluster of the default kubeconfig. The diff subcommand uses
+// buildDiffCmd, which honours those flags.
 func runDiff(args []string) error {
 	fs := pflag.NewFlagSet("diff", pflag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
