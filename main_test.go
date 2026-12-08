@@ -513,7 +513,7 @@ func TestShouldProcessItem_SkipOwned(t *testing.T) {
 				},
 			},
 			skipOwned: true,
-			want:      true,
+			want:      false,
 		},
 		{
 			name: "owner reference without controller field, skipOwned on",
@@ -526,7 +526,7 @@ func TestShouldProcessItem_SkipOwned(t *testing.T) {
 				},
 			},
 			skipOwned: true,
-			want:      true,
+			want:      false,
 		},
 		{
 			name: "controlling owner reference, skipOwned on",
@@ -1229,6 +1229,24 @@ func TestListable(t *testing.T) {
 		got := listable(meta.APIResource{Name: "x", Verbs: tc.verbs})
 		if got != tc.want {
 			t.Errorf("listable(%v) = %v, want %v", tc.verbs, got, tc.want)
+		}
+	}
+}
+
+func TestNamespacePatternMatches(t *testing.T) {
+	t.Parallel()
+
+	existing := map[string]struct{}{"demo": {}, "team-a": {}}
+
+	for pattern, want := range map[string]bool{
+		"demo":     true,
+		"team-*":   true,
+		"_cluster": true,
+		"other":    false,
+		"prod-*":   false,
+	} {
+		if got := namespacePatternMatches(pattern, existing); got != want {
+			t.Errorf("%q: got %v, want %v", pattern, got, want)
 		}
 	}
 }

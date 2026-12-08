@@ -166,16 +166,19 @@ you apply, but one key per cluster, held by its controller. SOPS: one or more
 age keys of your own, works without a controller and for any cluster, but
 applying needs a decryption step (`sops decrypt`, Flux).
 
-To dump only specific namespaces, use `--namespaces` (or `-n`) with a comma-separated list, for example `--namespaces kube-system,default`.
+To dump only specific namespaces, use `--namespaces` (or `-n`) with a comma-separated list, for example `--namespaces kube-system,default`. Entries may be globs (`'team-*'`), and `_cluster` selects the cluster-scoped resources (including all Namespace objects), like the `_cluster/` directory of the dump: `--namespaces 'demo,_cluster'`. A Namespace object is also selected by its own name. Each entry must match an existing namespace.
 
 To dump only resources whose `metadata.name` matches a regex, use `--name-regex` (or `-x`), for example `--name-regex '^kube-apiserver-.*'`.
 
 To skip resources whose `metadata.name` matches a glob, use `--skip-name-glob`, for example `--skip-name-glob 'foo-*'` skips every resource whose name starts with `foo-`. The glob is anchored, so `foo-*` matches `foo-bar` but not `myfoo-bar`. For more selective skipping (by kind, group, or namespace too), use `skipResources` in the ignore config (see below).
 
-To skip resources that are managed by a controller (i.e. resources with an entry in
-`metadata.ownerReferences` where `controller: true`), use `--skip-owned` (or `-O`). For example,
-Pods owned by a ReplicaSet, ReplicaSets owned by a Deployment, or Jobs owned by a CronJob will be
-skipped. Resources with non-controlling owner references are still dumped.
+To skip resources that are created by a controller or operator (i.e. resources with an entry in
+`metadata.ownerReferences`, controlling or not), use `--skip-owned` (or `-O`). For example,
+Pods owned by a ReplicaSet, ReplicaSets owned by a Deployment, Jobs owned by a CronJob, or the
+RoleBindings Strimzi creates for a Kafka (with `controller: false`) will be skipped. Manifests
+written by hand or rendered by a tool cannot contain an owner reference (it needs the uid of the
+owner). A few controllers add one to objects you wrote, though: Cluster API to the ConfigMaps and
+Secrets of a ClusterResourceSet and to the templates of a ClusterClass.
 
 `--skip-owned` also skips resources that Kubernetes autogenerates without an owner reference:
 
@@ -260,7 +263,7 @@ Flags:
       --kind string                        Comma-separated list of kind globs to dump (e.g. 'ConfigMap,Secret,Cluster*')
       --kubeconfig string                  Path to the kubeconfig file (default: $KUBECONFIG or ~/.kube/config)
   -x, --name-regex string                  Only dump resources where metadata.name matches this regex
-  -n, --namespaces string                  Comma-separated list of namespaces to dump
+  -n, --namespaces string                  Comma-separated list of namespaces (or globs) to dump; _cluster selects cluster-scoped resources
   -o, --out-dir dir                        Output directory (must not exist) (default out)
   -q, --quiet                              Quiet, suppress output
       --read-resource-names-from path      Read resource identifiers (kind/namespace/name) from a YAML file or directory and dump only those resources. Useful to dump a specific subset of cluster resources from the api-server.
@@ -269,7 +272,7 @@ Flags:
       --sealed-secrets-controller string   Like --sealed-secrets-cert, but fetch the certificate from the controller through the api-server (namespace/name, e.g. kube-system/sealed-secrets-controller)
       --secrets-as-stringdata              With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data (default true)
       --skip-name-glob string              Skip resources where metadata.name matches this glob (e.g. 'foo-*' skips names starting with 'foo-')
-  -O, --skip-owned                         Skip resources that have a controlling owner reference (e.g., Pods owned by a ReplicaSet) or that Kubernetes autogenerates from other resources (e.g., aggregated ClusterRoles)
+  -O, --skip-owned                         Skip resources that have an owner reference, controlling or not (e.g., Pods owned by a ReplicaSet, RoleBindings of a Strimzi Kafka), or that Kubernetes autogenerates from other resources (e.g., aggregated ClusterRoles)
       --sops-age-recipient sops decrypt    With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). sops decrypt reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes
 
 Use "dumpall [command] --help" for more information about a command.
