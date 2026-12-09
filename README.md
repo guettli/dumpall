@@ -297,9 +297,12 @@ Skipped resources                          old  new
     Pod                                      0   85
 ```
 
-Resources that the api-server never returns are not counted, for example
-the namespaces of `--exclude-namespaces` (field selector) and, without
-`--dump-secrets`, the Secrets of the cluster.
+Resources that dumpall never fetches from the api-server are not counted on
+the cluster side: the namespaces of `--exclude-namespaces` (field
+selector), the Secrets without `--dump-secrets`, and the kinds that
+`--kind` or a `skipResources` rule for a whole kind excludes (dumpall does
+not list them). On the dump side these filters run per resource, so they
+are counted there.
 
 ## See Changes
 

@@ -595,6 +595,8 @@ type diffOpts struct {
 	// kubeconfig holds the persistent --kubeconfig and --context flags of
 	// the root command. Nil means defaults.
 	kubeconfig *kubeconfigOptions
+	// summaryOut receives the summary of skipped resources; nil: stderr.
+	summaryOut io.Writer
 }
 
 func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
@@ -779,9 +781,14 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	compareErr := compareDirs(tempA, labelA, tempB, localDumpDir, strings.TrimSpace(d.readYamlFrom))
 
 	// stderr, after the diff: stdout stays the diff.
-	err = skips.WriteSummary(os.Stderr)
+	summaryOut := d.summaryOut
+	if summaryOut == nil {
+		summaryOut = os.Stderr
+	}
+
+	err = skips.WriteSummary(summaryOut)
 	if err != nil {
-		return fmt.Errorf("diff: %w", err)
+		return errors.Join(compareErr, fmt.Errorf("diff: %w", err))
 	}
 
 	return compareErr

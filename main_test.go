@@ -1308,18 +1308,50 @@ func TestReadYAMLFrom_CountsSkips(t *testing.T) {
 	}
 
 	rows := skips.Rows()
-	got := make([]string, 0, len(rows))
-
-	for _, row := range rows {
-		got = append(got, fmt.Sprintf("%s|%s|%v", row.Reason, row.Kind, row.Counts))
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 rows, got %v", rows)
 	}
 
-	want := []string{
-		"--namespaces: namespace not selected|ConfigMap|[0 1]",
-		skipReasonNoSecrets + "|Secret|[0 1]",
+	for i, want := range []struct{ reason, kind string }{
+		{"--namespaces: namespace not selected", "ConfigMap"},
+		{skipReasonNoSecrets, "Secret"},
+		{"skipResources[3] in common config", "Pod"},
+	} {
+		if row := rows[i]; row.Reason != want.reason || row.Kind != want.kind || !slices.Equal(row.Counts, []int{0, 1}) {
+			t.Errorf("row %d: got %v, want %s %s [0 1]", i, row, want.reason, want.kind)
+		}
+	}
+}
+
+func TestRunDiffCore_SkipSummarySides(t *testing.T) {
+	t.Parallel()
+
+	newDir := t.TempDir()
+	oldDir := t.TempDir()
+	pod := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: %s\n  namespace: demo\n"
+
+	err := os.WriteFile(filepath.Join(newDir, "pods.yaml"), []byte(fmt.Sprintf(pod, "a")+"---\n"+fmt.Sprintf(pod, "b")), 0o600)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || !strings.HasPrefix(got[2], "skipResources[") || !strings.HasSuffix(got[2], "|Pod|[0 1]") {
-		t.Fatalf("got %q", got)
+	err = os.WriteFile(filepath.Join(oldDir, "pod.yaml"), []byte(fmt.Sprintf(pod, "c")), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var summary bytes.Buffer
+
+	err = runDiffCore(diffOpts{readYamlFrom: newDir, quiet: true, summaryOut: &summary}, oldDir)
+	if err != nil {
+		t.Fatalf("expected no differences, got %v", err)
+	}
+
+	// The local dump is old, --read-yaml-from (or the cluster) new.
+	want := "Skipped resources  old  new\n" +
+		"  skipResources[3] in common config\n" +
+		"    Pod              1    2\n"
+	if got := summary.String(); got != want {
+		t.Fatalf("expected 1 Pod skipped on the old side and 2 on the new one, got:\n%s", got)
 	}
 }
