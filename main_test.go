@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/guettli/kubenorm/normalize"
 	"github.com/spf13/cobra"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -1274,5 +1276,50 @@ func TestReadYAMLFrom_UnmatchedNamespaces(t *testing.T) {
 
 	if want := []string{"typo", "_cluster"}; !slices.Equal(opts.unmatchedNamespaces, want) {
 		t.Fatalf("got %v, want %v", opts.unmatchedNamespaces, want)
+	}
+}
+
+func TestReadYAMLFrom_CountsSkips(t *testing.T) {
+	t.Parallel()
+
+	inputDir := t.TempDir()
+	outputDir := filepath.Join(t.TempDir(), "out")
+
+	input := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: demo\n---\n" +
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: other\n---\n" +
+		"apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n  namespace: demo\n---\n" +
+		"apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  namespace: demo\n"
+
+	err := os.WriteFile(filepath.Join(inputDir, "all.yaml"), []byte(input), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	skips := normalize.NewSkipCounts("old", "new")
+	opts := finalizedOpts(t, &options{
+		outputDir: outputDir, quiet: true, namespacesCSV: "demo",
+		ignoreConfigUseCommon: true, skipSecrets: true,
+	})
+	opts.skips, opts.skipColumn = skips, 1
+
+	err = readYAMLFrom(inputDir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rows := skips.Rows()
+	got := make([]string, 0, len(rows))
+
+	for _, row := range rows {
+		got = append(got, fmt.Sprintf("%s|%s|%v", row.Reason, row.Kind, row.Counts))
+	}
+
+	want := []string{
+		"--namespaces: namespace not selected|ConfigMap|[0 1]",
+		skipReasonNoSecrets + "|Secret|[0 1]",
+	}
+
+	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || !strings.HasPrefix(got[2], "skipResources[") || !strings.HasSuffix(got[2], "|Pod|[0 1]") {
+		t.Fatalf("got %q", got)
 	}
 }
