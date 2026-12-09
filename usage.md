@@ -218,6 +218,8 @@ dumpall completion zsh [flags]
 
 Diff the current cluster state against a local dump directory.
 Both sides are normalized before comparing (common ignore config applied by default).
+If filters dropped resources, a summary on stderr counts them per reason and kind,
+for the old side (the local dump) and the new side (the cluster).
 
 ```text
 dumpall diff <local-dump-dir> [flags]

@@ -97,6 +97,10 @@ type options struct {
 	// skipSecrets: skip Secrets read from files, like the api-server side
 	// skips them without --dump-secrets (diff against the cluster).
 	skipSecrets bool
+	// skips counts the skipped resources in column skipColumn (diff: the
+	// summary per side); nil counts nothing.
+	skips      *normalize.SkipCounts
+	skipColumn int
 	// previousSecrets: the encrypted Secrets of the dump --clean-out-dir
 	// removes, keyed by path relative to outputDir (see reuseEncryptedSecret).
 	previousSecrets       map[string][]byte
@@ -591,6 +595,8 @@ type diffOpts struct {
 	// kubeconfig holds the persistent --kubeconfig and --context flags of
 	// the root command. Nil means defaults.
 	kubeconfig *kubeconfigOptions
+	// summaryOut receives the summary of skipped resources; nil: stderr.
+	summaryOut io.Writer
 }
 
 func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
@@ -599,7 +605,7 @@ func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:          "diff <local-dump-dir>",
 		Short:        "Diff the current cluster state against a local dump",
-		Long:         "Diff the current cluster state against a local dump directory.\nBoth sides are normalized before comparing (common ignore config applied by default).",
+		Long:         "Diff the current cluster state against a local dump directory.\nBoth sides are normalized before comparing (common ignore config applied by default).\nIf filters dropped resources, a summary on stderr counts them per reason and kind,\nfor the old side (the local dump) and the new side (the cluster).",
 		SilenceUsage: true,
 		Args:         cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
@@ -724,8 +730,13 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 		}
 	}
 
+	// The local dump (B) is the old side, the cluster (A) the new one, like
+	// in the diff output.
+	skips := normalize.NewSkipCounts("old", "new")
+
 	optsA := buildOpts(tempA, d.readYamlFrom)
 	optsA.deferNamespaceWarning = true
+	optsA.skips, optsA.skipColumn = skips, 1
 
 	err = finalizeOpts(optsA)
 	if err != nil {
@@ -739,6 +750,7 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 
 	optsB := buildOpts(tempB, localDumpDir)
 	optsB.deferNamespaceWarning = true
+	optsB.skips, optsB.skipColumn = skips, 0
 	// Without --dump-secrets the cluster side has no Secrets at all.
 	optsB.skipSecrets = d.readYamlFrom == "" && !d.dumpSecrets
 
@@ -766,7 +778,20 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 		warnUnmatchedNamespaces(unmatched)
 	}
 
-	return compareDirs(tempA, labelA, tempB, localDumpDir, strings.TrimSpace(d.readYamlFrom))
+	compareErr := compareDirs(tempA, labelA, tempB, localDumpDir, strings.TrimSpace(d.readYamlFrom))
+
+	// stderr, after the diff: stdout stays the diff.
+	summaryOut := d.summaryOut
+	if summaryOut == nil {
+		summaryOut = os.Stderr
+	}
+
+	err = skips.WriteSummary(summaryOut)
+	if err != nil {
+		return errors.Join(compareErr, fmt.Errorf("diff: %w", err))
+	}
+
+	return compareErr
 }
 
 type checkNormalizedOpts struct {
@@ -1067,16 +1092,28 @@ func readYAMLFrom(path string, opts *options) error {
 	resources = slices.DeleteFunc(resources, func(r normalize.Resource) bool {
 		u := r.Unstructured()
 
-		return (opts.skipSealedSecretOwned && createdBySealedSecret(u, opts.sealedSecretNames)) ||
-			(opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1")
+		switch {
+		case opts.skipSealedSecretOwned && createdBySealedSecret(u, opts.sealedSecretNames):
+			opts.countSkip(normalize.Skip{Reason: skipReasonSealedSecret}, u)
+		case opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1":
+			opts.countSkip(normalize.Skip{Reason: skipReasonNoSecrets}, u)
+		default:
+			return false
+		}
+
+		return true
 	})
 
 	input := resources
 	normOpts := opts.normOptions()
 
-	resources, err = normOpts.Process(input)
+	resources, skipped, err := normOpts.ProcessSkipped(input)
 	if err != nil {
 		return fmt.Errorf("--read-yaml-from: %w", err)
+	}
+
+	if opts.skips != nil {
+		opts.skips.AddSkipped(opts.skipColumn, skipped)
 	}
 
 	// A dump from the api-server checks --namespaces against the cluster
@@ -1745,9 +1782,29 @@ func getVersion(groupVersion string) string {
 	return parts[len(parts)-1]
 }
 
+// Skip reasons of dumpall, in addition to those of kubenorm.
+const (
+	skipReasonSealedSecret = "Secret created from a SealedSecret"
+	skipReasonNotListed    = "--read-resource-names-from: not listed"
+	skipReasonNoSecrets    = "Secret, the cluster side has none without --dump-secrets" //nolint:gosec // a message, no credential
+)
+
 func shouldProcessItem(item *unstructured.Unstructured, isNamespaced bool, opts *options) bool {
+	skip := itemSkip(item, isNamespaced, opts)
+	if skip.Reason == "" {
+		return true
+	}
+
+	opts.countSkip(skip, item)
+
+	return false
+}
+
+// itemSkip tells why shouldProcessItem drops the item; the zero Skip if it
+// is kept.
+func itemSkip(item *unstructured.Unstructured, isNamespaced bool, opts *options) normalize.Skip {
 	if opts.skipSealedSecretOwned && createdBySealedSecret(item, opts.sealedSecretNames) {
-		return false
+		return normalize.Skip{Reason: skipReasonSealedSecret}
 	}
 
 	if opts.resourceNameFilter != nil {
@@ -1758,11 +1815,18 @@ func shouldProcessItem(item *unstructured.Unstructured, isNamespaced bool, opts 
 
 		key := resourceNameKey{Kind: item.GetKind(), Namespace: ns, Name: item.GetName()}
 		if _, ok := opts.resourceNameFilter[key]; !ok {
-			return false
+			return normalize.Skip{Reason: skipReasonNotListed}
 		}
 	}
 
-	return opts.normOptions().Include(item, isNamespaced)
+	return opts.normOptions().SkipReason(item, isNamespaced)
+}
+
+// countSkip counts a skipped item for the summary of diff.
+func (o *options) countSkip(skip normalize.Skip, item *unstructured.Unstructured) {
+	if o.skips != nil {
+		o.skips.Add(o.skipColumn, skip, item)
+	}
 }
 
 func writeDumpMeta(outputDir, clusterHost, sealedSecretsCert string) error {

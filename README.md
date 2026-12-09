@@ -281,6 +281,29 @@ Use "dumpall [command] --help" for more information about a command.
 
 For details on all subcommands and flags see [usage.md](usage.md).
 
+## Diff with the cluster
+
+`dumpall diff out` compares the cluster with the dump in `out`; the dump is
+the old side, the cluster the new one. If filters dropped resources, a
+summary on stderr counts them per reason and kind, for each side:
+
+```text
+Skipped resources                          old  new
+  --skip-owned: has ownerReference
+    RoleBinding.rbac.authorization.k8s.io    0   12
+  Secret, the cluster side has none without --dump-secrets
+    Secret                                   7    0
+  skipResources[3] in common config
+    Pod                                      0   85
+```
+
+Resources that dumpall never fetches from the api-server are not counted on
+the cluster side: the namespaces of `--exclude-namespaces` (field
+selector), the Secrets without `--dump-secrets`, and the kinds that
+`--kind` or a `skipResources` rule for a whole kind excludes (dumpall does
+not list them). On the dump side these filters run per resource, so they
+are counted there.
+
 ## See Changes
 
 After running dumpall you can modify your cluster, or just wait some time.

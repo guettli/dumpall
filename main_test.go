@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/guettli/kubenorm/normalize"
 	"github.com/spf13/cobra"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -1274,5 +1276,82 @@ func TestReadYAMLFrom_UnmatchedNamespaces(t *testing.T) {
 
 	if want := []string{"typo", "_cluster"}; !slices.Equal(opts.unmatchedNamespaces, want) {
 		t.Fatalf("got %v, want %v", opts.unmatchedNamespaces, want)
+	}
+}
+
+func TestReadYAMLFrom_CountsSkips(t *testing.T) {
+	t.Parallel()
+
+	inputDir := t.TempDir()
+	outputDir := filepath.Join(t.TempDir(), "out")
+
+	input := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: demo\n---\n" +
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: other\n---\n" +
+		"apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n  namespace: demo\n---\n" +
+		"apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  namespace: demo\n"
+
+	err := os.WriteFile(filepath.Join(inputDir, "all.yaml"), []byte(input), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	skips := normalize.NewSkipCounts("old", "new")
+	opts := finalizedOpts(t, &options{
+		outputDir: outputDir, quiet: true, namespacesCSV: "demo",
+		ignoreConfigUseCommon: true, skipSecrets: true,
+	})
+	opts.skips, opts.skipColumn = skips, 1
+
+	err = readYAMLFrom(inputDir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rows := skips.Rows()
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 rows, got %v", rows)
+	}
+
+	for i, want := range []struct{ reason, kind string }{
+		{"--namespaces: namespace not selected", "ConfigMap"},
+		{skipReasonNoSecrets, "Secret"},
+		{"skipResources[3] in common config", "Pod"},
+	} {
+		if row := rows[i]; row.Reason != want.reason || row.Kind != want.kind || !slices.Equal(row.Counts, []int{0, 1}) {
+			t.Errorf("row %d: got %v, want %s %s [0 1]", i, row, want.reason, want.kind)
+		}
+	}
+}
+
+func TestRunDiffCore_SkipSummarySides(t *testing.T) {
+	t.Parallel()
+
+	newDir := t.TempDir()
+	oldDir := t.TempDir()
+	pod := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: %s\n  namespace: demo\n"
+
+	err := os.WriteFile(filepath.Join(newDir, "pods.yaml"), []byte(fmt.Sprintf(pod, "a")+"---\n"+fmt.Sprintf(pod, "b")), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.WriteFile(filepath.Join(oldDir, "pod.yaml"), []byte(fmt.Sprintf(pod, "c")), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var summary bytes.Buffer
+
+	err = runDiffCore(diffOpts{readYamlFrom: newDir, quiet: true, summaryOut: &summary}, oldDir)
+	if err != nil {
+		t.Fatalf("expected no differences, got %v", err)
+	}
+
+	// The local dump is old, --read-yaml-from (or the cluster) new.
+	want := "Skipped resources  old  new\n" +
+		"  skipResources[3] in common config\n" +
+		"    Pod              1    2\n"
+	if got := summary.String(); got != want {
+		t.Fatalf("expected 1 Pod skipped on the old side and 2 on the new one, got:\n%s", got)
 	}
 }
