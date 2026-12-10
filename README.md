@@ -188,9 +188,10 @@ Secrets of a ClusterResourceSet and to the templates of a ClusterClass.
 - The `kube-root-ca.crt` ConfigMap that the root-ca-cert-publisher creates in every namespace.
 
 EndpointSlices that the endpointslice controllers generate from Services are never dumped;
-hand-written ones (for a Service without selector) are. The same holds for Endpoints: those
-the endpoints controller generates for a Service with a selector, and `default/kubernetes`
-(reconciled by the api-server), are never dumped; hand-written ones (for a Service without
+hand-written ones (for a Service without selector) are. The api-server reconciles the
+Endpoints and the EndpointSlice of the Service `default/kubernetes`; they are never dumped.
+The same holds for Endpoints: those the endpoints controller generates for a Service with a
+selector are never dumped; hand-written ones (for a Service without
 selector) are. The EndpointSliceMirroring controller recreates the EndpointSlices of
 hand-written Endpoints, so those EndpointSlices are not dumped either. Endpoints used as a
 leader election lock (annotation `control-plane.alpha.kubernetes.io/leader`) are skipped like

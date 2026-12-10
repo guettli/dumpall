@@ -596,6 +596,12 @@ func runDump(opts *options) error {
 		sealedCert = opts.sealer.fingerprint
 	}
 
+	// A dump that matches no resource creates no directory while writing.
+	err = os.MkdirAll(opts.outputDir, opts.dirMode())
+	if err != nil {
+		return fmt.Errorf("failed to create output directory: %w", err)
+	}
+
 	return writeDumpMeta(opts.outputDir, config.Host, sealedCert)
 }
 
@@ -1526,7 +1532,18 @@ func resolveExcludeNamespaceFieldSelector(client dynamic.Interface, opts *option
 var (
 	endpointsGVR = schema.GroupVersionResource{Version: "v1", Resource: "endpoints"}
 	servicesGVR  = schema.GroupVersionResource{Version: "v1", Resource: "services"}
+
+	endpointSlicesGR = schema.GroupResource{Group: "discovery.k8s.io", Resource: "endpointslices"}
+
+	// kubernetesService: the api-server reconciles the Endpoints and the
+	// EndpointSlice of the Service default/kubernetes itself. The
+	// EndpointSlice has no managed-by label, so labelSelectors keeps it.
+	kubernetesService = types.NamespacedName{Namespace: "default", Name: "kubernetes"}
 )
+
+func isKubernetesService(item *unstructured.Unstructured) bool {
+	return item.GetNamespace() == kubernetesService.Namespace && item.GetName() == kubernetesService.Name
+}
 
 // leaderAnnotation marks an Endpoints object that is used as a leader
 // election lock (the resource lock before Leases), not for a Service.
@@ -1562,8 +1579,7 @@ func generatedEndpointsFilter(client dynamic.Interface, fieldSelector string) (f
 	}
 
 	return func(item *unstructured.Unstructured) bool {
-		key := types.NamespacedName{Namespace: item.GetNamespace(), Name: item.GetName()}
-		if key == (types.NamespacedName{Namespace: "default", Name: "kubernetes"}) {
+		if isKubernetesService(item) {
 			return true
 		}
 
@@ -1571,7 +1587,7 @@ func generatedEndpointsFilter(client dynamic.Interface, fieldSelector string) (f
 			return true
 		}
 
-		return withSelector[key]
+		return withSelector[types.NamespacedName{Namespace: item.GetNamespace(), Name: item.GetName()}]
 	}, nil
 }
 
@@ -1625,11 +1641,15 @@ func enqueueGVRItems(client dynamic.Interface, job gvrListJob, opts *options, wr
 	}
 
 	generated := func(*unstructured.Unstructured) bool { return false }
-	if job.gvr == endpointsGVR {
+
+	switch {
+	case job.gvr == endpointsGVR:
 		generated, err = generatedEndpointsFilter(client, listOpts.FieldSelector)
 		if err != nil {
 			return err
 		}
+	case job.gvr.GroupResource() == endpointSlicesGR:
+		generated = isKubernetesService
 	}
 
 	for i := range list.Items {
