@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gavv/cobradoc"
@@ -106,6 +107,9 @@ type options struct {
 	// summary per side); nil counts nothing.
 	skips      *normalize.SkipCounts
 	skipColumn int
+	// clusterSide: diff of a dump directory against the api-server, the
+	// options of the api-server side (see countUnlisted); nil otherwise.
+	clusterSide *options
 	// previousSecrets: the encrypted Secrets of the dump --clean-out-dir
 	// removes, keyed by path relative to outputDir (see reuseEncryptedSecret).
 	previousSecrets       map[string][]byte
@@ -137,6 +141,11 @@ type options struct {
 	// --skip-name-glob and --exclude-namespaces (see finalizeOpts).
 	normCfg              *normalize.Config
 	excludeFieldSelector string
+	// listedKinds: the kinds a dump from the api-server lists; nil before
+	// listing. unfilteredKinds: those listed without the fieldSelector of
+	// --exclude-namespaces (see enqueueGVRItems). For countsSkip.
+	listedKinds     *kindSet
+	unfilteredKinds kindSet
 	// announceContext prints the kubeconfig context even with quiet set
 	// (diff is quiet by default but must not compare the wrong cluster
 	// silently).
@@ -160,6 +169,7 @@ type resourceWriteJob struct {
 }
 
 type gvrListJob struct {
+	kind         string
 	groupVersion string
 	resourceName string
 	gvr          schema.GroupVersionResource
@@ -624,8 +634,11 @@ type diffOpts struct {
 	// the root command. Nil means defaults.
 	kubeconfig *kubeconfigOptions
 	// summaryOut receives the summary of skipped resources; nil: stderr.
-	summaryOut io.Writer
+	summaryOut    io.Writer
+	noSkipSummary bool
 }
+
+const noSkipSummaryHelp = "Do not write the summary of skipped resources to stderr"
 
 func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	d := diffOpts{kubeconfig: kubeconfig}
@@ -633,7 +646,7 @@ func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:          "diff <local-dump-dir>",
 		Short:        "Diff the current cluster state against a local dump",
-		Long:         "Diff the current cluster state against a local dump directory.\nBoth sides are normalized before comparing (common ignore config applied by default).\nIf filters dropped resources, a summary on stderr counts them per reason and kind,\nfor the old side (the local dump) and the new side (the cluster).",
+		Long:         "Diff the current cluster state against a local dump directory.\nBoth sides are normalized before comparing (common ignore config applied by default).\nIf filters dropped resources, a summary on stderr counts them per reason and kind,\nfor the old side (the local dump) and the new side (the cluster).\nThe cluster side shows \"-\" for resources dumpall does not list there\n(--kind, --exclude-namespaces, Secrets without --dump-secrets, skip rules of whole kinds).",
 		SilenceUsage: true,
 		Args:         cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
@@ -657,6 +670,7 @@ func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	cmd.Flags().BoolVarP(&d.skipOwned, "skip-owned", "O", false, "Skip resources with an owner reference (controlling or not)")
 	cmd.Flags().StringSliceVar(&d.sealedKeys, "sealed-secrets-key", nil, sealedKeyFlagHelp)
 	cmd.Flags().BoolVarP(&d.quiet, "quiet", "q", true, "Suppress progress output")
+	cmd.Flags().BoolVar(&d.noSkipSummary, "no-skip-summary", false, noSkipSummaryHelp)
 
 	return cmd
 }
@@ -684,6 +698,7 @@ func runDiff(args []string) error {
 	fs.BoolVarP(&d.skipOwned, "skip-owned", "O", false, "Skip resources with an owner reference (controlling or not)")
 	fs.StringSliceVar(&d.sealedKeys, "sealed-secrets-key", nil, sealedKeyFlagHelp)
 	fs.BoolVarP(&d.quiet, "quiet", "q", true, "Suppress progress output")
+	fs.BoolVar(&d.noSkipSummary, "no-skip-summary", false, noSkipSummaryHelp)
 
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s diff [flags] <local-dump-dir>\n\nDiff the current cluster state against a local dump directory.\nBoth sides are normalized before comparing (common ignore config applied by default).\n\nFlags:\n", toolNameForUsageOutput)
@@ -782,6 +797,12 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	// Without --dump-secrets the cluster side has no Secrets at all.
 	optsB.skipSecrets = d.readYamlFrom == "" && !d.dumpSecrets
 
+	if d.readYamlFrom == "" {
+		optsB.clusterSide = optsA
+
+		skips.SetUncountedNote("not listed from the cluster, so not counted")
+	}
+
 	err = finalizeOpts(optsB)
 	if err != nil {
 		return fmt.Errorf("configuring source B: %w", err)
@@ -812,6 +833,10 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	summaryOut := d.summaryOut
 	if summaryOut == nil {
 		summaryOut = os.Stderr
+	}
+
+	if d.noSkipSummary {
+		return compareErr
 	}
 
 	err = skips.WriteSummary(summaryOut)
@@ -1122,9 +1147,13 @@ func readYAMLFrom(path string, opts *options) error {
 
 		switch {
 		case opts.skipSealedSecretOwned && createdBySealedSecret(u, opts.sealedSecretNames):
-			opts.countSkip(normalize.Skip{Reason: skipReasonSealedSecret}, u)
+			skip := normalize.Skip{Reason: skipReasonSealedSecret}
+			opts.countSkip(skip, u)
+			opts.countUnlisted(skip, u, r.Namespaced())
 		case opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1":
-			opts.countSkip(normalize.Skip{Reason: skipReasonNoSecrets}, u)
+			skip := normalize.Skip{Reason: skipReasonNoSecrets}
+			opts.countSkip(skip, u)
+			opts.countUnlisted(skip, u, r.Namespaced())
 		default:
 			return false
 		}
@@ -1142,6 +1171,10 @@ func readYAMLFrom(path string, opts *options) error {
 
 	if opts.skips != nil {
 		opts.skips.AddSkipped(opts.skipColumn, skipped)
+
+		for i := range skipped {
+			opts.countUnlisted(skipped[i].Skip, skipped[i].Resource.Unstructured(), skipped[i].Resource.Namespaced())
+		}
 	}
 
 	// A dump from the api-server checks --namespaces against the cluster
@@ -1409,6 +1442,8 @@ func readFromAPIServer(client dynamic.Interface, resourceList []*meta.APIResourc
 	})
 
 	gvrJobs := make([]gvrListJob, 0)
+	listed := &kindSet{}
+	opts.listedKinds = listed
 
 	for _, apiGroup := range resourceList {
 		sort.Slice(apiGroup.APIResources, func(i int, j int) bool {
@@ -1426,19 +1461,14 @@ func readFromAPIServer(client dynamic.Interface, resourceList []*meta.APIResourc
 			}
 
 			group := getGroup(apiGroup.GroupVersion)
-			if opts.normCfg.SkipsEveryResourceOf(group, resource.Kind) {
+			if !opts.listsKind(group, resource.Kind) {
 				continue
 			}
 
-			if !opts.dumpSecrets && resource.Kind == kindSecret {
-				continue
-			}
-
-			if len(opts.kindFilter) > 0 && !matchesAnyGlob(opts.kindFilter, resource.Kind) {
-				continue
-			}
+			listed.add(schema.GroupKind{Group: group, Kind: resource.Kind})
 
 			gvrJobs = append(gvrJobs, gvrListJob{
+				kind:         resource.Kind,
 				groupVersion: apiGroup.GroupVersion,
 				resourceName: resource.Name,
 				gvr: schema.GroupVersionResource{
@@ -1484,6 +1514,75 @@ func readFromAPIServer(client dynamic.Interface, resourceList []*meta.APIResourc
 	closeEventsWhenDone(producerDone, listerWorkerCount, writerDone, writerCount, writeJobs, events)
 
 	return finalizeProcessing(events, opts)
+}
+
+// listsKind tells whether a dump from the api-server lists resources of
+// this kind at all (besides toSkip and listable).
+func (o *options) listsKind(group, kind string) bool {
+	switch {
+	case o.normCfg.SkipsEveryResourceOf(group, kind):
+		return false
+	case !o.dumpSecrets && kind == kindSecret:
+		return false
+	case len(o.kindFilter) > 0 && !matchesAnyGlob(o.kindFilter, kind):
+		return false
+	}
+
+	return true
+}
+
+// kindSet is a set of kinds, safe for concurrent use.
+type kindSet struct {
+	mu    sync.Mutex
+	kinds map[schema.GroupKind]struct{}
+}
+
+func (s *kindSet) add(gk schema.GroupKind) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.kinds == nil {
+		s.kinds = map[schema.GroupKind]struct{}{}
+	}
+
+	s.kinds[gk] = struct{}{}
+}
+
+func (s *kindSet) has(gk schema.GroupKind) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, ok := s.kinds[gk]
+
+	return ok
+}
+
+// countsSkip tells whether a dump from the api-server can count item,
+// dropped for skip: it lists the kind (listedKinds, set by the dump), and
+// the namespaces of --exclude-namespaces only where the api-server rejects
+// the fieldSelector (unfilteredKinds). A resource in an excluded namespace
+// that was dropped for another reason first (--skip-owned) has no
+// excludeNamespaces reason: the row of that reason is counted elsewhere.
+func (o *options) countsSkip(skip normalize.Skip, item *unstructured.Unstructured, isNamespaced bool) bool {
+	gk := item.GroupVersionKind().GroupKind()
+
+	if o.listedKinds != nil {
+		if !o.listedKinds.has(gk) {
+			return false
+		}
+	} else if !o.listsKind(gk.Group, gk.Kind) {
+		return false
+	}
+
+	return !isNamespaced || !strings.HasPrefix(skip.Reason, "excludeNamespaces") || o.unfilteredKinds.has(gk)
+}
+
+// countUnlisted marks the counts of the cluster side (clusterSide) as not
+// known for skipped items it cannot count, see countsSkip.
+func (o *options) countUnlisted(skip normalize.Skip, item *unstructured.Unstructured, isNamespaced bool) {
+	if o.skips != nil && o.clusterSide != nil && !o.clusterSide.countsSkip(skip, item, isNamespaced) {
+		o.skips.MarkUncounted(o.clusterSide.skipColumn, skip, item)
+	}
 }
 
 var namespacesGVR = schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
@@ -1634,6 +1733,8 @@ func enqueueGVRItems(client dynamic.Interface, job gvrListJob, opts *options, wr
 		// excluded namespaces client-side.
 		listOpts.FieldSelector = ""
 		list, err = client.Resource(job.gvr).List(context.TODO(), listOpts)
+
+		opts.unfilteredKinds.add(schema.GroupKind{Group: job.gvr.Group, Kind: job.kind})
 	}
 
 	if err != nil {
