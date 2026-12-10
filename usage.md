@@ -220,6 +220,8 @@ Diff the current cluster state against a local dump directory.
 Both sides are normalized before comparing (common ignore config applied by default).
 If filters dropped resources, a summary on stderr counts them per reason and kind,
 for the old side (the local dump) and the new side (the cluster).
+The cluster side shows "-" for resources dumpall does not list there
+(--kind, --exclude-namespaces, Secrets without --dump-secrets, skip rules of whole kinds).
 
 ```text
 dumpall diff <local-dump-dir> [flags]
@@ -236,6 +238,7 @@ dumpall diff <local-dump-dir> [flags]
   -x, --name-regex string            Only compare resources where metadata.name matches this regex
   -n, --namespaces string            Comma-separated list of namespaces (or globs) to compare; _cluster selects cluster-scoped resources
       --no-common-ignore-config      Disable the embedded common ignore config (compare raw resources)
+      --no-skip-summary              Do not write the summary of skipped resources to stderr
   -q, --quiet                        Suppress progress output (default true)
       --read-yaml-from string        Deprecated, use kubenorm diff. Read YAML from file/dir (source A) instead of connecting to cluster
       --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML: 'kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml'), to compare the values of SealedSecrets written by --sealed-secrets-cert. Needed with --dump-secrets (-s)

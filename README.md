@@ -303,20 +303,21 @@ summary on stderr counts them per reason and kind, for each side:
 
 ```text
 Skipped resources                          old  new
+  --namespaces: namespace not selected
+    ConfigMap                                3   40
   --skip-owned: has ownerReference
     RoleBinding.rbac.authorization.k8s.io    0   12
   Secret, the cluster side has none without --dump-secrets
-    Secret                                   7    0
-  skipResources[3] in common config
-    Pod                                      0   85
+    Secret                                   7    -
+  -: not listed from the cluster, so not counted
 ```
 
-Resources that dumpall never fetches from the api-server are not counted on
-the cluster side: the namespaces of `--exclude-namespaces` (field
-selector), the Secrets without `--dump-secrets`, and the kinds that
-`--kind` or a `skipResources` rule for a whole kind excludes (dumpall does
-not list them). On the dump side these filters run per resource, so they
-are counted there.
+dumpall does not fetch some resources from the api-server at all: the
+namespaces of `--exclude-namespaces` (field selector), the Secrets without
+`--dump-secrets`, and the kinds that `--kind` or a `skipResources` rule for a
+whole kind excludes. The cluster side cannot count them, so it shows `-`. On
+the dump side these filters run per resource, so they are counted there.
+`--no-skip-summary` hides the summary.
 
 ## See Changes
 

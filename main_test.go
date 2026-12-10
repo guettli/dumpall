@@ -1323,6 +1323,74 @@ func TestReadYAMLFrom_CountsSkips(t *testing.T) {
 	}
 }
 
+func TestReadYAMLFrom_MarksUnlistedOnClusterSide(t *testing.T) {
+	t.Parallel()
+
+	inputDir := t.TempDir()
+
+	input := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: demo\n---\n" +
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: tmp-1\n---\n" +
+		"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: d\n  namespace: demo\n---\n" +
+		"apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n  namespace: demo\n---\n" +
+		"apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  namespace: demo\n---\n" +
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: other\n"
+
+	err := os.WriteFile(filepath.Join(inputDir, "all.yaml"), []byte(input), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newOpts := func(dir string) *options {
+		return finalizedOpts(t, &options{
+			outputDir: filepath.Join(t.TempDir(), dir), quiet: true,
+			ignoreConfigUseCommon: true, kindFilterCSV: "ConfigMap,Pod,Secret",
+			excludeNamespacesCSV: "tmp-*", namespacesCSV: "demo,tmp-*",
+		})
+	}
+
+	skips := normalize.NewSkipCounts("old", "new")
+	cluster := newOpts("cluster")
+	cluster.skips, cluster.skipColumn = skips, 1
+
+	dump := newOpts("dump")
+	dump.skips, dump.skipColumn = skips, 0
+	dump.skipSecrets = true
+	dump.clusterSide = cluster
+
+	err = readYAMLFrom(inputDir, dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := map[string][]bool{}
+	for _, row := range skips.Rows() {
+		got[row.Reason+" "+row.Kind] = row.Uncounted
+	}
+
+	// The api-server side never lists the Deployment (--kind), the
+	// ConfigMap in tmp-1 (--exclude-namespaces), Secrets (no
+	// --dump-secrets) and Pods (a skip rule of the whole kind). It lists
+	// the ConfigMap in other and drops it for --namespaces: counted.
+	want := map[string]bool{
+		"--kind: kind does not match Deployment.apps":    true,
+		"excludeNamespaces tmp-* ConfigMap":              true,
+		skipReasonNoSecrets + " Secret":                  true,
+		"skipResources[3] in common config Pod":          true,
+		"--namespaces: namespace not selected ConfigMap": false,
+	}
+
+	for key, uncounted := range got {
+		wantNew, ok := want[key]
+		if !ok || uncounted[0] || uncounted[1] != wantNew {
+			t.Errorf("%s: uncounted %v, want [false %v] (known: %v)", key, uncounted, wantNew, ok)
+		}
+	}
+
+	if len(got) != len(want) {
+		t.Fatalf("expected %d rows, got %v", len(want), got)
+	}
+}
+
 func TestRunDiffCore_SkipSummarySides(t *testing.T) {
 	t.Parallel()
 
@@ -1353,5 +1421,12 @@ func TestRunDiffCore_SkipSummarySides(t *testing.T) {
 		"    Pod              1    2\n"
 	if got := summary.String(); got != want {
 		t.Fatalf("expected 1 Pod skipped on the old side and 2 on the new one, got:\n%s", got)
+	}
+
+	summary.Reset()
+
+	err = runDiffCore(diffOpts{readYamlFrom: newDir, quiet: true, summaryOut: &summary, noSkipSummary: true}, oldDir)
+	if err != nil || summary.Len() != 0 {
+		t.Fatalf("expected no summary with --no-skip-summary, got %v:\n%s", err, summary.String())
 	}
 }
