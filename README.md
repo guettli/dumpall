@@ -192,7 +192,16 @@ hand-written ones (for a Service without selector) are. The same holds for Endpo
 the endpoints controller generates for a Service with a selector, and `default/kubernetes`
 (reconciled by the api-server), are never dumped; hand-written ones (for a Service without
 selector) are. The EndpointSliceMirroring controller recreates the EndpointSlices of
-hand-written Endpoints, so those EndpointSlices are not dumped either.
+hand-written Endpoints, so those EndpointSlices are not dumped either. Endpoints used as a
+leader election lock (annotation `control-plane.alpha.kubernetes.io/leader`) are skipped like
+Leases. Some operators keep their state in Endpoints without a Service selector, for example
+Patroni (Zalando postgres-operator); skip those with `skipResources` in the ignore config:
+
+```yaml
+skipResources:
+  - kind: Endpoints
+    name: my-postgres*
+```
 
 Deprecated, will be removed: `--read-yaml-from` (use `kubenorm norm`),
 `diff --read-yaml-from` (use `kubenorm diff`) and `check-normalized` (use

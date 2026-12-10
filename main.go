@@ -1528,18 +1528,56 @@ var (
 	servicesGVR  = schema.GroupVersionResource{Version: "v1", Resource: "services"}
 )
 
+// leaderAnnotation marks an Endpoints object that is used as a leader
+// election lock (the resource lock before Leases), not for a Service.
+const leaderAnnotation = "control-plane.alpha.kubernetes.io/leader"
+
 // generatedEndpointsFilter returns a func that tells whether Endpoints are
 // generated, i.e. runtime state that must not be dumped:
-//   - the Endpoints of a Service with a selector: the endpoints controller
-//     generates them. Since Kubernetes 1.33 the label selector in
-//     labelSelectors already drops them; this check covers older clusters.
+//   - the Endpoints of a Service with a selector (and not of type
+//     ExternalName): the endpoints controller generates them. Since
+//     Kubernetes 1.33 the label selector in labelSelectors already drops
+//     them; this check covers older clusters.
 //   - default/kubernetes: the api-server reconciles them.
+//   - leader election locks (leaderAnnotation), like Leases.
 //
 // Endpoints of a Service without selector (for example an external database)
 // are written by hand and kept. The EndpointSliceMirroring controller copies
 // them to EndpointSlices, which labelSelectors drops, so without dumping the
 // Endpoints they would be lost.
+//
+// Without the permission to list Services, only the label selector and the
+// other rules apply; a warning is printed.
 func generatedEndpointsFilter(client dynamic.Interface, fieldSelector string) (func(*unstructured.Unstructured) bool, error) {
+	withSelector, err := servicesWithSelector(client, fieldSelector)
+	if apierrors.IsForbidden(err) {
+		fmt.Fprintf(warnOut, "Warning: Endpoints: cannot list Services (%v). "+
+			"On clusters before Kubernetes 1.33 the Endpoints the endpoints controller generates are dumped, too.\n", err)
+
+		withSelector, err = map[types.NamespacedName]bool{}, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return func(item *unstructured.Unstructured) bool {
+		key := types.NamespacedName{Namespace: item.GetNamespace(), Name: item.GetName()}
+		if key == (types.NamespacedName{Namespace: "default", Name: "kubernetes"}) {
+			return true
+		}
+
+		if _, ok := item.GetAnnotations()[leaderAnnotation]; ok {
+			return true
+		}
+
+		return withSelector[key]
+	}, nil
+}
+
+// servicesWithSelector returns the Services whose Endpoints the endpoints
+// controller manages: those with a selector, except type ExternalName.
+func servicesWithSelector(client dynamic.Interface, fieldSelector string) (map[types.NamespacedName]bool, error) {
 	listOpts := meta.ListOptions{FieldSelector: fieldSelector}
 
 	list, err := client.Resource(servicesGVR).List(context.TODO(), listOpts)
@@ -1555,20 +1593,16 @@ func generatedEndpointsFilter(client dynamic.Interface, fieldSelector string) (f
 	withSelector := make(map[types.NamespacedName]bool)
 
 	for i := range list.Items {
-		selector, _, _ := unstructured.NestedMap(list.Items[i].Object, "spec", "selector")
-		if len(selector) > 0 {
+		obj := list.Items[i].Object
+		selector, _, _ := unstructured.NestedMap(obj, "spec", "selector")
+		serviceType, _, _ := unstructured.NestedString(obj, "spec", "type")
+
+		if len(selector) > 0 && serviceType != "ExternalName" {
 			withSelector[types.NamespacedName{Namespace: list.Items[i].GetNamespace(), Name: list.Items[i].GetName()}] = true
 		}
 	}
 
-	return func(item *unstructured.Unstructured) bool {
-		key := types.NamespacedName{Namespace: item.GetNamespace(), Name: item.GetName()}
-		if key == (types.NamespacedName{Namespace: "default", Name: "kubernetes"}) {
-			return true
-		}
-
-		return withSelector[key]
-	}, nil
+	return withSelector, nil
 }
 
 func enqueueGVRItems(client dynamic.Interface, job gvrListJob, opts *options, writeJobs chan<- resourceWriteJob) error {

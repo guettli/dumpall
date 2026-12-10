@@ -258,7 +258,7 @@ YAML
 # with-selector belongs to a Service with selector (clusters before 1.33),
 # labeled carries the label of the endpoints controller (1.33+).
 for name in with-selector external-db labeled; do
-	kubectl apply -f - >/dev/null 2>&1 <<-YAML
+	kubectl apply -f - 2>&1 >/dev/null <<-YAML | grep -v 'Endpoints is deprecated' || true
 		apiVersion: v1
 		kind: Endpoints
 		metadata:
@@ -272,12 +272,16 @@ for name in with-selector external-db labeled; do
 		  - port: 5432
 	YAML
 done
-dumpall -o "$work/endpoints" --kind Endpoints
+dumpall -o "$work/endpoints" --kind Endpoints 2>"$work/endpoints.log"
+! grep -i 'deprecated' "$work/endpoints.log" || fail "deprecation warning of v1 Endpoints printed"
 ep="$work/endpoints/dumpall-e2e/Endpoints"
 [ -f "$ep/external-db.yaml" ] || fail "Endpoints of a Service without selector missing"
 [ ! -e "$ep/with-selector.yaml" ] || fail "Endpoints of a Service with selector dumped"
 [ ! -e "$ep/labeled.yaml" ] || fail "Endpoints labeled by the endpoints controller dumped"
 [ ! -e "$work/endpoints/default/Endpoints/kubernetes.yaml" ] || fail "default/kubernetes Endpoints dumped"
+dumpall -o "$work/endpoints-excl" --kind Endpoints --exclude-namespaces 'kube-*'
+[ -f "$work/endpoints-excl/dumpall-e2e/Endpoints/external-db.yaml" ] || fail "--exclude-namespaces: hand-written Endpoints missing"
+[ ! -e "$work/endpoints-excl/dumpall-e2e/Endpoints/with-selector.yaml" ] || fail "--exclude-namespaces: generated Endpoints dumped"
 
 echo "--- quantities in custom resources are canonical (CRDs of the cluster)"
 dumpall -o "$work/cr" --namespaces dumpall-e2e --kind Widget
