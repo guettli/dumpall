@@ -28,6 +28,7 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
@@ -53,15 +54,19 @@ var toSkip = map[string][]string{
 	appsV1:                   {"replicasets"},
 	"coordination.k8s.io/v1": {"leases"},
 	"events.k8s.io/v1":       {"events"},
-	"v1":                     {"events", "componentstatuses", "endpoints"},
+	"v1":                     {"events", "componentstatuses"},
 }
 
 // labelSelectors restricts the listing of a resource type. The endpointslice
 // controllers generate EndpointSlices from Services and Endpoints (runtime
 // state); hand-written ones, for a Service without selector, are desired state.
+// The same holds for Endpoints: the endpoints controller generates them for
+// Services with a selector and labels them since Kubernetes 1.33. Older
+// clusters don't set the label, see generatedEndpointsFilter.
 var labelSelectors = map[string]string{
 	"endpointslices": "endpointslice.kubernetes.io/managed-by notin " +
 		"(endpointslice-controller.k8s.io,endpointslicemirroring-controller.k8s.io)",
+	"endpoints": "endpoints.kubernetes.io/managed-by!=endpoint-controller",
 }
 
 type dumpMeta struct {
@@ -474,7 +479,24 @@ func restConfig(kc *kubeconfigOptions, announce bool) (*rest.Config, error) {
 		announceContext(kc.context, kubeconfig, config.Host)
 	}
 
+	config.WarningHandlerWithContext = endpointsDeprecationFilter{next: rest.WarningLogger{}}
+
 	return config, nil
+}
+
+// endpointsDeprecationFilter drops the deprecation warning of v1 Endpoints:
+// dumpall lists them to keep hand-written ones (see generatedEndpointsFilter),
+// so the warning would be printed on every dump. Other warnings are passed on.
+type endpointsDeprecationFilter struct {
+	next rest.WarningHandlerWithContext
+}
+
+func (f endpointsDeprecationFilter) HandleWarningHeaderWithContext(ctx context.Context, code int, agent string, text string) {
+	if strings.HasPrefix(text, "v1 Endpoints is deprecated") {
+		return
+	}
+
+	f.next.HandleWarningHeaderWithContext(ctx, code, agent, text)
 }
 
 // kubeClientConfig reads the kubeconfig (--kubeconfig, $KUBECONFIG or
@@ -1501,6 +1523,88 @@ func resolveExcludeNamespaceFieldSelector(client dynamic.Interface, opts *option
 	return nil
 }
 
+var (
+	endpointsGVR = schema.GroupVersionResource{Version: "v1", Resource: "endpoints"}
+	servicesGVR  = schema.GroupVersionResource{Version: "v1", Resource: "services"}
+)
+
+// leaderAnnotation marks an Endpoints object that is used as a leader
+// election lock (the resource lock before Leases), not for a Service.
+const leaderAnnotation = "control-plane.alpha.kubernetes.io/leader"
+
+// generatedEndpointsFilter returns a func that tells whether Endpoints are
+// generated, i.e. runtime state that must not be dumped:
+//   - the Endpoints of a Service with a selector (and not of type
+//     ExternalName): the endpoints controller generates them. Since
+//     Kubernetes 1.33 the label selector in labelSelectors already drops
+//     them; this check covers older clusters.
+//   - default/kubernetes: the api-server reconciles them.
+//   - leader election locks (leaderAnnotation), like Leases.
+//
+// Endpoints of a Service without selector (for example an external database)
+// are written by hand and kept. The EndpointSliceMirroring controller copies
+// them to EndpointSlices, which labelSelectors drops, so without dumping the
+// Endpoints they would be lost.
+//
+// Without the permission to list Services, only the label selector and the
+// other rules apply; a warning is printed.
+func generatedEndpointsFilter(client dynamic.Interface, fieldSelector string) (func(*unstructured.Unstructured) bool, error) {
+	withSelector, err := servicesWithSelector(client, fieldSelector)
+	if apierrors.IsForbidden(err) {
+		fmt.Fprintf(warnOut, "Warning: Endpoints: cannot list Services (%v). "+
+			"On clusters before Kubernetes 1.33 the Endpoints the endpoints controller generates are dumped, too.\n", err)
+
+		withSelector, err = map[types.NamespacedName]bool{}, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return func(item *unstructured.Unstructured) bool {
+		key := types.NamespacedName{Namespace: item.GetNamespace(), Name: item.GetName()}
+		if key == (types.NamespacedName{Namespace: "default", Name: "kubernetes"}) {
+			return true
+		}
+
+		if _, ok := item.GetAnnotations()[leaderAnnotation]; ok {
+			return true
+		}
+
+		return withSelector[key]
+	}, nil
+}
+
+// servicesWithSelector returns the Services whose Endpoints the endpoints
+// controller manages: those with a selector, except type ExternalName.
+func servicesWithSelector(client dynamic.Interface, fieldSelector string) (map[types.NamespacedName]bool, error) {
+	listOpts := meta.ListOptions{FieldSelector: fieldSelector}
+
+	list, err := client.Resource(servicesGVR).List(context.TODO(), listOpts)
+	if err != nil && fieldSelector != "" && apierrors.IsBadRequest(err) {
+		listOpts.FieldSelector = ""
+		list, err = client.Resource(servicesGVR).List(context.TODO(), listOpts)
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("failed to list services to find generated endpoints: %w", err)
+	}
+
+	withSelector := make(map[types.NamespacedName]bool)
+
+	for i := range list.Items {
+		obj := list.Items[i].Object
+		selector, _, _ := unstructured.NestedMap(obj, "spec", "selector")
+		serviceType, _, _ := unstructured.NestedString(obj, "spec", "type")
+
+		if len(selector) > 0 && serviceType != "ExternalName" {
+			withSelector[types.NamespacedName{Namespace: list.Items[i].GetNamespace(), Name: list.Items[i].GetName()}] = true
+		}
+	}
+
+	return withSelector, nil
+}
+
 func enqueueGVRItems(client dynamic.Interface, job gvrListJob, opts *options, writeJobs chan<- resourceWriteJob) error {
 	listOpts := meta.ListOptions{LabelSelector: labelSelectors[job.gvr.Resource]}
 	if job.isNamespaced && opts.excludeFieldSelector != "" {
@@ -1520,9 +1624,17 @@ func enqueueGVRItems(client dynamic.Interface, job gvrListJob, opts *options, wr
 		return fmt.Errorf("failed to list resources for %s: %w", job.gvr.Resource, err)
 	}
 
+	generated := func(*unstructured.Unstructured) bool { return false }
+	if job.gvr == endpointsGVR {
+		generated, err = generatedEndpointsFilter(client, listOpts.FieldSelector)
+		if err != nil {
+			return err
+		}
+	}
+
 	for i := range list.Items {
 		item := list.Items[i]
-		if !shouldProcessItem(&item, job.isNamespaced, opts) {
+		if generated(&item) || !shouldProcessItem(&item, job.isNamespaced, opts) {
 			continue
 		}
 
