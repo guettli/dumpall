@@ -171,6 +171,10 @@ dumpall -o "$work/excluded" --exclude-namespaces 'dumpall-*' >"$work/excluded.lo
 [ ! -e "$work/excluded/_cluster/Namespace/dumpall-e2e.yaml" ] || fail "excluded Namespace object dumped"
 [ -f "$work/excluded/default/Service/kubernetes.yaml" ] || fail "other namespaces missing"
 
+echo "--- a dump that matches no resource writes only the metadata"
+dumpall -o "$work/empty" --kind ConfigMap --name-regex '^no-such-name$'
+[ "$(find "$work/empty" -type f)" = "$work/empty/_dumpall_meta.yaml" ] || fail "empty dump: want only _dumpall_meta.yaml"
+
 echo "--- --kind"
 dumpall -o "$work/kind" --kind ConfigMap --namespaces dumpall-e2e
 other=$(find "$work/kind" -type f ! -name _dumpall_meta.yaml ! -path '*/ConfigMap/*')
@@ -222,6 +226,9 @@ done
 dumpall -o "$work/slices" --namespaces dumpall-e2e --kind EndpointSlice
 [ -f "$work/slices/dumpall-e2e/discovery.k8s.io_EndpointSlice/manual.yaml" ] || fail "hand-written EndpointSlice missing"
 [ ! -e "$work/slices/dumpall-e2e/discovery.k8s.io_EndpointSlice/generated.yaml" ] || fail "generated EndpointSlice dumped"
+kubectl get endpointslice -n default kubernetes >/dev/null || fail "test setup: api-server created no EndpointSlice default/kubernetes"
+dumpall -o "$work/slices-default" --namespaces default --kind EndpointSlice
+[ ! -e "$work/slices-default/default/discovery.k8s.io_EndpointSlice/kubernetes.yaml" ] || fail "EndpointSlice default/kubernetes (api-server) dumped"
 
 echo "--- hand-written Endpoints are dumped, generated ones not"
 kubectl apply -f - >/dev/null <<-YAML
