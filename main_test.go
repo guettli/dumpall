@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 const (
@@ -1388,6 +1390,75 @@ func TestReadYAMLFrom_MarksUnlistedOnClusterSide(t *testing.T) {
 
 	if len(got) != len(want) {
 		t.Fatalf("expected %d rows, got %v", len(want), got)
+	}
+}
+
+func TestReadYAMLFrom_UnlistedRowsKeepRealCounts(t *testing.T) {
+	t.Parallel()
+
+	inputDir := t.TempDir()
+
+	owned := "apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: %s\n  namespace: %s\n" +
+		"  ownerReferences:\n  - apiVersion: v1\n    kind: ConfigMap\n    name: o\n    uid: u\nroleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: r}\n"
+	input := fmt.Sprintf(owned, "a", "tmp-1") + "---\n" + fmt.Sprintf(owned, "b", "demo") + "---\n" +
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: tmp-1\n---\n" +
+		"apiVersion: apps/v1\nkind: ReplicaSet\nmetadata:\n  name: rs\n  namespace: demo\n" +
+		"  ownerReferences:\n  - apiVersion: apps/v1\n    kind: Deployment\n    name: d\n    uid: u\n---\n" +
+		"apiVersion: v1\nkind: Secret\nmetadata:\n  name: sealed\n  namespace: demo\n"
+
+	err := os.WriteFile(filepath.Join(inputDir, "all.yaml"), []byte(input), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newOpts := func(dir string) *options {
+		return finalizedOpts(t, &options{
+			outputDir: filepath.Join(t.TempDir(), dir), quiet: true,
+			ignoreConfigUseCommon: true, skipOwned: true, excludeNamespacesCSV: "tmp-*",
+			kindFilterCSV: "RoleBinding,ConfigMap,ReplicaSet,Secret",
+		})
+	}
+
+	skips := normalize.NewSkipCounts("old", "new")
+	cluster := newOpts("cluster")
+	cluster.skips, cluster.skipColumn = skips, 1
+	// As set by a dump: ReplicaSets are in toSkip; ConfigMaps were listed
+	// without the fieldSelector.
+	cluster.listedKinds = &kindSet{}
+	cluster.listedKinds.add(schema.GroupKind{Group: "rbac.authorization.k8s.io", Kind: "RoleBinding"})
+	cluster.listedKinds.add(schema.GroupKind{Kind: "ConfigMap"})
+	cluster.unfilteredKinds.add(schema.GroupKind{Kind: "ConfigMap"})
+
+	dump := newOpts("dump")
+	dump.skips, dump.skipColumn = skips, 0
+	dump.skipSecrets = true
+	dump.skipSealedSecretOwned = true
+	dump.sealedSecretNames = map[string]struct{}{"demo/sealed": {}}
+	dump.clusterSide = cluster
+
+	err = readYAMLFrom(inputDir, dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := map[string]bool{}
+	for _, row := range skips.Rows() {
+		got[row.Reason+" "+row.Kind] = row.Uncounted[1]
+	}
+
+	want := map[string]bool{
+		// Owned in an excluded namespace: --skip-owned comes first, the
+		// cluster counts this row in the other namespaces.
+		"--skip-owned: has ownerReference RoleBinding.rbac.authorization.k8s.io": false,
+		// Listed without fieldSelector: counted client-side.
+		"excludeNamespaces tmp-* ConfigMap": false,
+		// toSkip: never listed.
+		"--skip-owned: has ownerReference ReplicaSet.apps": true,
+		// No Secrets without --dump-secrets.
+		skipReasonSealedSecret + " Secret": true,
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("uncounted on the cluster side:\ngot  %v\nwant %v", got, want)
 	}
 }
 

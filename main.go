@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gavv/cobradoc"
@@ -140,6 +141,11 @@ type options struct {
 	// --skip-name-glob and --exclude-namespaces (see finalizeOpts).
 	normCfg              *normalize.Config
 	excludeFieldSelector string
+	// listedKinds: the kinds a dump from the api-server lists; nil before
+	// listing. unfilteredKinds: those listed without the fieldSelector of
+	// --exclude-namespaces (see enqueueGVRItems). For countsSkip.
+	listedKinds     *kindSet
+	unfilteredKinds kindSet
 	// announceContext prints the kubeconfig context even with quiet set
 	// (diff is quiet by default but must not compare the wrong cluster
 	// silently).
@@ -163,6 +169,7 @@ type resourceWriteJob struct {
 }
 
 type gvrListJob struct {
+	kind         string
 	groupVersion string
 	resourceName string
 	gvr          schema.GroupVersionResource
@@ -1140,7 +1147,9 @@ func readYAMLFrom(path string, opts *options) error {
 
 		switch {
 		case opts.skipSealedSecretOwned && createdBySealedSecret(u, opts.sealedSecretNames):
-			opts.countSkip(normalize.Skip{Reason: skipReasonSealedSecret}, u)
+			skip := normalize.Skip{Reason: skipReasonSealedSecret}
+			opts.countSkip(skip, u)
+			opts.countUnlisted(skip, u, r.Namespaced())
 		case opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1":
 			skip := normalize.Skip{Reason: skipReasonNoSecrets}
 			opts.countSkip(skip, u)
@@ -1433,6 +1442,8 @@ func readFromAPIServer(client dynamic.Interface, resourceList []*meta.APIResourc
 	})
 
 	gvrJobs := make([]gvrListJob, 0)
+	listed := &kindSet{}
+	opts.listedKinds = listed
 
 	for _, apiGroup := range resourceList {
 		sort.Slice(apiGroup.APIResources, func(i int, j int) bool {
@@ -1454,7 +1465,10 @@ func readFromAPIServer(client dynamic.Interface, resourceList []*meta.APIResourc
 				continue
 			}
 
+			listed.add(schema.GroupKind{Group: group, Kind: resource.Kind})
+
 			gvrJobs = append(gvrJobs, gvrListJob{
+				kind:         resource.Kind,
 				groupVersion: apiGroup.GroupVersion,
 				resourceName: resource.Name,
 				gvr: schema.GroupVersionResource{
@@ -1503,7 +1517,7 @@ func readFromAPIServer(client dynamic.Interface, resourceList []*meta.APIResourc
 }
 
 // listsKind tells whether a dump from the api-server lists resources of
-// this kind at all. Keep in sync with listsItem.
+// this kind at all (besides toSkip and listable).
 func (o *options) listsKind(group, kind string) bool {
 	switch {
 	case o.normCfg.SkipsEveryResourceOf(group, kind):
@@ -1517,30 +1531,56 @@ func (o *options) listsKind(group, kind string) bool {
 	return true
 }
 
-// listsItem tells whether a dump from the api-server lists item: its kind
-// (listsKind) and, for namespaced resources, its namespace (the
-// fieldSelector of --exclude-namespaces).
-func (o *options) listsItem(item *unstructured.Unstructured, isNamespaced bool) bool {
-	if !o.listsKind(item.GroupVersionKind().Group, item.GetKind()) {
+// kindSet is a set of kinds, safe for concurrent use.
+type kindSet struct {
+	mu    sync.Mutex
+	kinds map[schema.GroupKind]struct{}
+}
+
+func (s *kindSet) add(gk schema.GroupKind) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.kinds == nil {
+		s.kinds = map[schema.GroupKind]struct{}{}
+	}
+
+	s.kinds[gk] = struct{}{}
+}
+
+func (s *kindSet) has(gk schema.GroupKind) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, ok := s.kinds[gk]
+
+	return ok
+}
+
+// countsSkip tells whether a dump from the api-server can count item,
+// dropped for skip: it lists the kind (listedKinds, set by the dump), and
+// the namespaces of --exclude-namespaces only where the api-server rejects
+// the fieldSelector (unfilteredKinds). A resource in an excluded namespace
+// that was dropped for another reason first (--skip-owned) has no
+// excludeNamespaces reason: the row of that reason is counted elsewhere.
+func (o *options) countsSkip(skip normalize.Skip, item *unstructured.Unstructured, isNamespaced bool) bool {
+	gk := item.GroupVersionKind().GroupKind()
+
+	if o.listedKinds != nil {
+		if !o.listedKinds.has(gk) {
+			return false
+		}
+	} else if !o.listsKind(gk.Group, gk.Kind) {
 		return false
 	}
 
-	if isNamespaced {
-		for _, pattern := range o.normCfg.ExcludeNamespaces() {
-			if matchGlob(pattern, item.GetNamespace()) {
-				return false
-			}
-		}
-	}
-
-	return true
+	return !isNamespaced || !strings.HasPrefix(skip.Reason, "excludeNamespaces") || o.unfilteredKinds.has(gk)
 }
 
 // countUnlisted marks the counts of the cluster side (clusterSide) as not
-// known for skipped items the cluster side never lists: it cannot count
-// them.
+// known for skipped items it cannot count, see countsSkip.
 func (o *options) countUnlisted(skip normalize.Skip, item *unstructured.Unstructured, isNamespaced bool) {
-	if o.skips != nil && o.clusterSide != nil && !o.clusterSide.listsItem(item, isNamespaced) {
+	if o.skips != nil && o.clusterSide != nil && !o.clusterSide.countsSkip(skip, item, isNamespaced) {
 		o.skips.MarkUncounted(o.clusterSide.skipColumn, skip, item)
 	}
 }
@@ -1693,6 +1733,8 @@ func enqueueGVRItems(client dynamic.Interface, job gvrListJob, opts *options, wr
 		// excluded namespaces client-side.
 		listOpts.FieldSelector = ""
 		list, err = client.Resource(job.gvr).List(context.TODO(), listOpts)
+
+		opts.unfilteredKinds.add(schema.GroupKind{Group: job.gvr.Group, Kind: job.kind})
 	}
 
 	if err != nil {
