@@ -223,6 +223,62 @@ dumpall -o "$work/slices" --namespaces dumpall-e2e --kind EndpointSlice
 [ -f "$work/slices/dumpall-e2e/discovery.k8s.io_EndpointSlice/manual.yaml" ] || fail "hand-written EndpointSlice missing"
 [ ! -e "$work/slices/dumpall-e2e/discovery.k8s.io_EndpointSlice/generated.yaml" ] || fail "generated EndpointSlice dumped"
 
+echo "--- hand-written Endpoints are dumped, generated ones not"
+kubectl apply -f - >/dev/null <<-YAML
+	apiVersion: v1
+	kind: Service
+	metadata:
+	  name: with-selector
+	  namespace: dumpall-e2e
+	spec:
+	  selector:
+	    app: with-selector
+	  ports:
+	  - port: 80
+	---
+	apiVersion: v1
+	kind: Service
+	metadata:
+	  name: external-db
+	  namespace: dumpall-e2e
+	spec:
+	  ports:
+	  - port: 5432
+	---
+	apiVersion: v1
+	kind: Service
+	metadata:
+	  name: labeled
+	  namespace: dumpall-e2e
+	spec:
+	  ports:
+	  - port: 80
+YAML
+# envtest runs no controllers, so write the "generated" Endpoints by hand:
+# with-selector belongs to a Service with selector (clusters before 1.33),
+# labeled carries the label of the endpoints controller (1.33+).
+for name in with-selector external-db labeled; do
+	kubectl apply -f - >/dev/null 2>&1 <<-YAML
+		apiVersion: v1
+		kind: Endpoints
+		metadata:
+		  name: $name
+		  namespace: dumpall-e2e
+		  $([ $name = labeled ] && echo "labels: {endpoints.kubernetes.io/managed-by: endpoint-controller}")
+		subsets:
+		- addresses:
+		  - ip: 10.0.0.11
+		  ports:
+		  - port: 5432
+	YAML
+done
+dumpall -o "$work/endpoints" --kind Endpoints
+ep="$work/endpoints/dumpall-e2e/Endpoints"
+[ -f "$ep/external-db.yaml" ] || fail "Endpoints of a Service without selector missing"
+[ ! -e "$ep/with-selector.yaml" ] || fail "Endpoints of a Service with selector dumped"
+[ ! -e "$ep/labeled.yaml" ] || fail "Endpoints labeled by the endpoints controller dumped"
+[ ! -e "$work/endpoints/default/Endpoints/kubernetes.yaml" ] || fail "default/kubernetes Endpoints dumped"
+
 echo "--- quantities in custom resources are canonical (CRDs of the cluster)"
 dumpall -o "$work/cr" --namespaces dumpall-e2e --kind Widget
 grep -q 'size: 2Gi' "$work/cr/dumpall-e2e/example.com_Widget/w.yaml" || fail "CR quantity from the api-server not canonical"
