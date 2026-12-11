@@ -1230,6 +1230,15 @@ func readYAMLFrom(path string, opts *options) error {
 			skip := normalize.Skip{Reason: skipReasonSealedSecret}
 			opts.countSkip(skip, u)
 			opts.countUnlisted(skip, u, r.Namespaced())
+		case opts.clusterSide != nil && generatedByKubernetes(u):
+			// The cluster side never writes them: drop them here too, so they
+			// are no "deleted" difference.
+			skip := normalize.Skip{Reason: skipReasonGenerated}
+			opts.countSkip(skip, u)
+
+			if opts.skips != nil {
+				opts.skips.MarkUncounted(opts.clusterSide.skipColumn, skip, u)
+			}
 		case opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1":
 			skip := normalize.Skip{Reason: skipReasonNoSecrets}
 			opts.countSkip(skip, u)
@@ -1664,10 +1673,6 @@ func (o *options) countsSkip(skip normalize.Skip, item *unstructured.Unstructure
 		return false
 	}
 
-	if droppedByAPIServer(item, gk) {
-		return false
-	}
-
 	return !isNamespaced || !strings.HasPrefix(skip.Reason, "excludeNamespaces") || o.unfilteredKinds.has(gk)
 }
 
@@ -1677,12 +1682,31 @@ var labelSelectorKinds = map[schema.GroupKind]string{
 	{Kind: "Endpoints"}: resourceEndpoints,
 }
 
-// droppedByAPIServer tells whether a dump from the api-server never sees
-// item, although it lists the kind: the label selector of labelSelectors
-// excludes it (generated EndpointSlices and Endpoints), or it belongs to
-// the Service default/kubernetes, which enqueueGVRItems drops uncounted.
-func droppedByAPIServer(item *unstructured.Unstructured, gk schema.GroupKind) bool {
-	resource, ok := labelSelectorKinds[gk]
+// labelSelectorParsed: labelSelectors parsed, for generatedByKubernetes.
+var labelSelectorParsed = func() map[string]labels.Selector {
+	parsed := make(map[string]labels.Selector, len(labelSelectors))
+
+	for resource, selector := range labelSelectors {
+		sel, err := labels.Parse(selector)
+		if err != nil {
+			// Constant input: TestLabelSelectorsParse covers it.
+			sel = labels.SelectorFromSet(nil)
+		}
+
+		parsed[resource] = sel
+	}
+
+	return parsed
+}()
+
+// generatedByKubernetes tells whether a dump from the api-server never
+// writes item, although it lists the kind: generated EndpointSlices and
+// Endpoints (excluded by labelSelectors), those of the Service
+// default/kubernetes, and leader election locks. Endpoints of a Service
+// with selector on clusters before 1.33 have no label; they need the
+// Services (generatedEndpointsFilter) and are not detected here.
+func generatedByKubernetes(item *unstructured.Unstructured) bool {
+	resource, ok := labelSelectorKinds[item.GroupVersionKind().GroupKind()]
 	if !ok {
 		return false
 	}
@@ -1691,12 +1715,13 @@ func droppedByAPIServer(item *unstructured.Unstructured, gk schema.GroupKind) bo
 		return true
 	}
 
-	selector, err := labels.Parse(labelSelectors[resource])
-	if err != nil {
-		return false
+	if resource == resourceEndpoints {
+		if _, ok := item.GetAnnotations()[leaderAnnotation]; ok {
+			return true
+		}
 	}
 
-	return !selector.Matches(labels.Set(item.GetLabels()))
+	return !labelSelectorParsed[resource].Matches(labels.Set(item.GetLabels()))
 }
 
 // countUnlisted marks the counts of the cluster side (clusterSide) as not
@@ -2034,6 +2059,37 @@ func processUnstructured(item *unstructured.Unstructured, isNamespaced bool, opt
 	return filePath, nil
 }
 
+// checkNoPlaintextCredentials fails if obj, which is not a Secret, holds
+// credentials that kubenorm's --redact-secrets would hide (env values with
+// a credential name, passwords in URLs, private keys, tokens, Helm release
+// ConfigMaps). With SOPS or sealing only Secrets are encrypted: writing them
+// would put plaintext on disk.
+func checkNoPlaintextCredentials(obj map[string]any) error {
+	copied := (&unstructured.Unstructured{Object: obj}).DeepCopy().Object
+
+	explanations, err := (&normalize.Options{RedactSecrets: true}).Explain([]normalize.Resource{{Object: copied}})
+	if err != nil {
+		return fmt.Errorf("checking for credentials: %w", err)
+	}
+
+	var paths []string
+
+	for _, explanation := range explanations {
+		for _, change := range explanation.Changes {
+			if change.Reason == "--redact-secrets" && change.Old != nil {
+				paths = append(paths, change.Path)
+			}
+		}
+	}
+
+	if len(paths) == 0 {
+		return nil
+	}
+
+	return fmt.Errorf("credentials outside of a Secret (%s): with --dump-secrets and SOPS or sealing only Secrets are encrypted, so this would write them in plaintext. "+
+		"Move the values into a Secret, or skip the resource (--skip-name-glob, an ignore config)", strings.Join(paths, ", "))
+}
+
 func writeYAML(filePath string, obj map[string]any, opts *options) error {
 	stripLastApplied(obj)
 
@@ -2053,6 +2109,13 @@ func writeYAML(filePath string, obj map[string]any, opts *options) error {
 	err := opts.normOptions().Normalize(obj)
 	if err != nil {
 		return fmt.Errorf("normalizing %s: %w", filePath, err)
+	}
+
+	if (len(opts.sopsRecipients) > 0 || opts.sealer != nil) && !isCoreSecret(obj) {
+		err = checkNoPlaintextCredentials(obj)
+		if err != nil {
+			return fmt.Errorf("%s: %w", filePath, err)
+		}
 	}
 
 	if seal {
@@ -2164,6 +2227,7 @@ func getVersion(groupVersion string) string {
 const (
 	skipReasonSealedSecret  = "Secret created from a SealedSecret"
 	skipReasonNotListed     = "--read-resource-names-from: not listed"
+	skipReasonGenerated     = "generated by Kubernetes, the cluster side does not list it"
 	skipReasonNoSecrets     = "Secret, the cluster side has none without --dump-secrets" //nolint:gosec // a message, no credential
 	skipReasonUnlisted      = "type could not be listed from the cluster"
 	skipReasonUnlistedLocal = "type could not be listed when the local dump was taken"
