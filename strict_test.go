@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 )
@@ -14,27 +16,71 @@ import (
 func TestDiscoveryFailures(t *testing.T) {
 	t.Parallel()
 
-	unlisted, err := discoveryFailures(nil)
+	unlisted, err := discoveryFailures(nil, nil)
 	if err != nil || unlisted != nil {
 		t.Fatalf("nil: got %v, %v", unlisted, err)
 	}
 
 	other := errors.New("connection refused")
 
-	_, err = discoveryFailures(other)
+	_, err = discoveryFailures(other, nil)
 	if !errors.Is(err, other) {
 		t.Fatalf("other error not returned: %v", err)
 	}
 
+	// metrics.k8s.io fails in two versions: reported once.
+	// example.com: v1beta1 fails, but v1 works, nothing is missing.
+	resourceList := []*meta.APIResourceList{
+		{GroupVersion: "example.com/v1", APIResources: []meta.APIResource{{Name: "widgets", Kind: "Widget"}}},
+	}
+
 	unlisted, err = discoveryFailures(&discovery.ErrGroupDiscoveryFailed{Groups: map[schema.GroupVersion]error{
 		{Group: "metrics.k8s.io", Version: "v1beta1"}: errors.New("503"),
-	}})
+		{Group: "metrics.k8s.io", Version: "v1"}:      errors.New("503"),
+		{Group: "example.com", Version: "v1beta1"}:    errors.New("stale"),
+	}}, resourceList)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if len(unlisted) != 1 || unlisted[0].name != "*.metrics.k8s.io" {
+	if len(unlisted) != 1 || unlisted[0].name != "*.metrics.k8s.io" || unlisted[0].group != "metrics.k8s.io" {
 		t.Fatalf("got %+v", unlisted)
+	}
+
+	if !strings.Contains(unlisted[0].err.Error(), "metrics.k8s.io/v1: 503; metrics.k8s.io/v1beta1: 503") {
+		t.Errorf("error lacks the versions: %v", unlisted[0].err)
+	}
+}
+
+func TestUnlistedCovers(t *testing.T) {
+	t.Parallel()
+
+	item := func(apiVersion, kind string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{"apiVersion": apiVersion, "kind": kind}}
+	}
+
+	unlisted := []unlistedType{
+		{name: "deployments.apps", group: "apps", kind: "Deployment"},
+		{name: "*.metrics.k8s.io", group: "metrics.k8s.io"},
+		{name: "configmaps", group: "", kind: "ConfigMap"},
+	}
+
+	tests := []struct {
+		apiVersion, kind string
+		want             bool
+	}{
+		{"apps/v1", "Deployment", true},
+		{"apps/v1", "StatefulSet", false},
+		{"metrics.k8s.io/v1beta1", "PodMetrics", true},
+		{"v1", "ConfigMap", true},
+		{"example.com/v1", "ConfigMap", false},
+		{"v1", "Secret", false},
+	}
+	for _, tt := range tests {
+		got := unlistedCovers(unlisted, item(tt.apiVersion, tt.kind))
+		if got != tt.want {
+			t.Errorf("%s %s: got %v, want %v", tt.apiVersion, tt.kind, got, tt.want)
+		}
 	}
 }
 
@@ -64,7 +110,7 @@ func TestReportUnlisted(t *testing.T) {
 		{name: "strict, all allowed", strict: true, allowed: []string{"*.metrics.k8s.io", "*.cnpg.io"}},
 		{
 			name: "quiet hides allowed", strict: true, quiet: true, allowed: []string{"*.metrics.k8s.io"}, wantErr: true,
-			wantOut: []string{"objectstores"}, notWantOut: []string{"metrics"},
+			wantOut: []string{"1 resource type could", "objectstores"}, notWantOut: []string{"metrics"},
 		},
 		{name: "quiet, all allowed: silent", quiet: true, allowed: []string{"*"}},
 	}

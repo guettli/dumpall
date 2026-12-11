@@ -76,6 +76,9 @@ type dumpMeta struct {
 	// SealedSecretsCert: the fingerprint of the certificate the Secrets were
 	// sealed with (--sealed-secrets-cert), empty if not sealed.
 	SealedSecretsCert string `yaml:"sealedSecretsCert,omitempty"`
+	// Unlisted: the resource types that could not be listed (see
+	// unlistedType), so the dump lacks their resources.
+	Unlisted []string `yaml:"unlisted,omitempty"`
 }
 
 type options struct {
@@ -601,7 +604,7 @@ func runDump(opts *options) error {
 	// group; the other groups are dumped.
 	resourceList, err := discoveryClient.ServerPreferredResources()
 
-	opts.unlisted, err = discoveryFailures(err)
+	opts.unlisted, err = discoveryFailures(err, resourceList)
 	if err != nil {
 		return fmt.Errorf("failed to discover resources: %w", err)
 	}
@@ -629,7 +632,7 @@ func runDump(opts *options) error {
 		return fmt.Errorf("failed to create output directory: %w", err)
 	}
 
-	err = writeDumpMeta(opts.outputDir, config.Host, sealedCert)
+	err = writeDumpMeta(opts.outputDir, config.Host, sealedCert, unlistedNames(opts.unlisted))
 	if err != nil {
 		return err
 	}
@@ -1176,6 +1179,11 @@ func readYAMLFrom(path string, opts *options) error {
 			skip := normalize.Skip{Reason: skipReasonNoSecrets}
 			opts.countSkip(skip, u)
 			opts.countUnlisted(skip, u, r.Namespaced())
+		case opts.clusterSide != nil && unlistedCovers(opts.clusterSide.unlisted, u):
+			// Not "deleted from cluster": the cluster side could not list it.
+			skip := normalize.Skip{Reason: skipReasonUnlisted}
+			opts.countSkip(skip, u)
+			opts.countUnlisted(skip, u, r.Namespaced())
 		default:
 			return false
 		}
@@ -1518,7 +1526,12 @@ func readFromAPIServer(client dynamic.Interface, resourceList []*meta.APIResourc
 				err := enqueueGVRItems(client, job, opts, writeJobs)
 				if err != nil {
 					events <- processingEvent{
-						unlisted: &unlistedType{name: resourceTypeName(job.gvr.GroupResource()), err: err},
+						unlisted: &unlistedType{
+							name:  resourceTypeName(job.gvr.GroupResource()),
+							group: job.gvr.Group,
+							kind:  job.kind,
+							err:   err,
+						},
 					}
 				}
 			}
@@ -2044,6 +2057,7 @@ const (
 	skipReasonSealedSecret = "Secret created from a SealedSecret"
 	skipReasonNotListed    = "--read-resource-names-from: not listed"
 	skipReasonNoSecrets    = "Secret, the cluster side has none without --dump-secrets" //nolint:gosec // a message, no credential
+	skipReasonUnlisted     = "type could not be listed from the cluster"
 )
 
 func shouldProcessItem(item *unstructured.Unstructured, isNamespaced bool, opts *options) bool {
@@ -2086,11 +2100,12 @@ func (o *options) countSkip(skip normalize.Skip, item *unstructured.Unstructured
 	}
 }
 
-func writeDumpMeta(outputDir, clusterHost, sealedSecretsCert string) error {
+func writeDumpMeta(outputDir, clusterHost, sealedSecretsCert string, unlisted []string) error {
 	m := dumpMeta{
 		DumpedAt:          time.Now().UTC(),
 		ClusterHost:       clusterHost,
 		SealedSecretsCert: sealedSecretsCert,
+		Unlisted:          unlisted,
 	}
 
 	data, err := yaml.Marshal(m)

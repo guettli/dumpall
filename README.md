@@ -108,6 +108,19 @@ dumpall --strict --allow-unlisted '*.metrics.k8s.io' --clean-out-dir -o out
 
 With `--quiet`, allowed types are not printed.
 
+- The types that could not be listed are recorded in `_dumpall_meta.yaml`
+  (`unlisted:`), so the gap stays visible after the output is gone.
+- `--strict` checks the exit code after writing. With `--clean-out-dir` the
+  previous dump is already replaced, so check the exit code before you commit
+  the dump to git.
+- `dumpall diff` does not show the resources of a type the cluster side
+  cannot list as "deleted from cluster"; the skip summary lists them with the
+  reason `type could not be listed from the cluster`.
+- If the discovery of an API group fails, dumpall does not know its kinds, so
+  the group counts even if `--kind`, `--namespaces` or the ignore config would
+  skip all of it (for example `*.metrics.k8s.io` with the common config, which
+  skips PodMetrics and NodeMetrics). Allow it with `--allow-unlisted`.
+
 ### Encrypted secrets (SOPS + age)
 
 With `--sops-age-recipient`, dumpall encrypts the values of Secrets with

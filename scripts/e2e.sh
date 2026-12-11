@@ -334,6 +334,13 @@ grep -q 'Error: --strict: ' "$work/limited-strict.log" || { cat "$work/limited-s
 grep -q '(allowed by --allow-unlisted)' "$work/limited-allowed.log" || fail "allowed types not reported"
 dumpall --context limited --strict --allow-unlisted '*.*' -o "$work/limited-quiet" 2>"$work/limited-quiet.log" || fail "--quiet --allow-unlisted failed"
 [ ! -s "$work/limited-quiet.log" ] || { cat "$work/limited-quiet.log"; fail "--quiet printed allowed types"; }
+grep -q '^ *- deployments.apps$' "$work/limited/_dumpall_meta.yaml" || { cat "$work/limited/_dumpall_meta.yaml"; fail "unlisted types not in _dumpall_meta.yaml"; }
+echo "--- diff: a type the cluster side cannot list is not 'deleted from cluster'"
+dumpall -o "$work/full" -n dumpall-e2e
+[ -f "$work/full/dumpall-e2e/apps_Deployment/app.yaml" ] || fail "test setup: no Deployment in the full dump"
+dumpall --context limited diff -n dumpall-e2e "$work/full" >"$work/limited-diff.out" 2>"$work/limited-diff.log" ||
+	{ cat "$work/limited-diff.out" "$work/limited-diff.log"; fail "diff with unlisted types found differences"; }
+grep -q 'type could not be listed from the cluster' "$work/limited-diff.log" || { cat "$work/limited-diff.log"; fail "diff: unlisted types not in the skip summary"; }
 if dumpall --strict --allow-unlisted '[' -o "$work/badglob" 2>/dev/null; then
 	fail "invalid --allow-unlisted glob accepted"
 fi
