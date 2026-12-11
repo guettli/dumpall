@@ -79,6 +79,9 @@ type dumpMeta struct {
 	// Unlisted: the resource types that could not be listed (see
 	// unlistedType), so the dump lacks their resources.
 	Unlisted []string `yaml:"unlisted,omitempty"`
+	// Backup: the dump was made with --backup (complete, Secrets
+	// encrypted), see dumpall render.
+	Backup bool `yaml:"backup,omitempty"`
 }
 
 type options struct {
@@ -96,6 +99,8 @@ type options struct {
 	// (from its _dumpall_meta.yaml); the cluster side skips them.
 	unlistedInOtherSide []string
 	dumpSecrets         bool
+	// backup: --backup, a complete dump for restore (see applyBackupPreset).
+	backup              bool
 	secretsAsStringData bool
 	sopsRecipients      []string
 	// sealedSecretsCert / sealedSecretsController: where the Sealed Secrets
@@ -260,11 +265,16 @@ use kubenorm directly.`,
 
 			opts.readResourceNamesFrom = strings.TrimSpace(opts.readResourceNamesFrom)
 
+			err := applyBackupPreset(cmd, opts)
+			if err != nil {
+				return err
+			}
+
 			if cmd.Flags().Changed("secrets-as-stringdata") && opts.secretsAsStringData && !opts.dumpSecrets {
 				return errors.New("--secrets-as-stringdata requires --dump-secrets (-s)")
 			}
 
-			err := finalizeOpts(opts)
+			err = finalizeOpts(opts)
 			if err != nil {
 				return err
 			}
@@ -296,6 +306,10 @@ use kubenorm directly.`,
 				return err
 			}
 
+			if opts.backup && len(opts.sopsRecipients) == 0 && opts.sealer == nil {
+				return errors.New("--backup: the Secrets must be encrypted, use --sops-age-recipient or --sealed-secrets-cert/--sealed-secrets-controller")
+			}
+
 			if opts.cleanOutDir {
 				err := cleanOutDir(opts)
 				if err != nil {
@@ -316,6 +330,7 @@ use kubenorm directly.`,
 	rootCmd.Flags().BoolVar(&opts.strict, "strict", false, "Exit with an error if a resource type could not be listed (missing RBAC, broken aggregated API, ...), after writing the dump. Without --strict a warning is printed")
 	rootCmd.Flags().StringSliceVar(&opts.allowUnlisted, "allow-unlisted", nil, allowUnlistedHelp)
 	rootCmd.Flags().BoolVarP(&opts.dumpSecrets, "dump-secrets", "s", false, "Dump secrets (disabled by default)")
+	rootCmd.Flags().BoolVar(&opts.backup, "backup", false, "A dump to restore from (see 'dumpall render'): implies --dump-secrets and --strict, requires --sops-age-recipient or --sealed-secrets-cert/--sealed-secrets-controller, and refuses --ignore-config, --ignore-config-use-common and --skip-owned")
 	rootCmd.Flags().BoolVar(&opts.secretsAsStringData, "secrets-as-stringdata", true, "With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data")
 	rootCmd.Flags().StringSliceVar(&opts.sopsRecipients, "sops-age-recipient", nil, "With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). `sops decrypt` reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes")
 	rootCmd.Flags().StringVar(&opts.sealedSecretsCert, "sealed-secrets-cert", "", "With --dump-secrets (-s): write Secrets as SealedSecrets (https://github.com/bitnami-labs/sealed-secrets), sealed with this certificate (file or URL, like kubeseal --cert). 'kubectl apply' works directly, the controller creates the Secrets. Secrets created by a SealedSecret are skipped (the SealedSecret is their source). With --clean-out-dir, unchanged Secrets keep their sealed file")
@@ -346,6 +361,7 @@ use kubenorm directly.`,
 	rootCmd.AddCommand(buildDiffCmd(kubeconfig))
 	rootCmd.AddCommand(buildCheckNormalizedCmd())
 	rootCmd.AddCommand(buildTopChurnCmd(kubeconfig))
+	rootCmd.AddCommand(buildRenderCmd())
 	rootCmd.AddCommand(buildShowCommonIgnoreConfigCmd())
 	rootCmd.AddCommand(buildVersionCmd())
 	rootCmd.AddCommand(buildGendocsCmd())
@@ -635,7 +651,12 @@ func runDump(opts *options) error {
 		return fmt.Errorf("failed to create output directory: %w", err)
 	}
 
-	err = writeDumpMeta(opts.outputDir, config.Host, sealedCert, unlistedNames(opts.unlisted))
+	err = writeDumpMeta(opts.outputDir, dumpMeta{
+		ClusterHost:       config.Host,
+		SealedSecretsCert: sealedCert,
+		Unlisted:          unlistedNames(opts.unlisted),
+		Backup:            opts.backup,
+	})
 	if err != nil {
 		return err
 	}
@@ -2150,13 +2171,8 @@ func (o *options) countSkip(skip normalize.Skip, item *unstructured.Unstructured
 	}
 }
 
-func writeDumpMeta(outputDir, clusterHost, sealedSecretsCert string, unlisted []string) error {
-	m := dumpMeta{
-		DumpedAt:          time.Now().UTC(),
-		ClusterHost:       clusterHost,
-		SealedSecretsCert: sealedSecretsCert,
-		Unlisted:          unlisted,
-	}
+func writeDumpMeta(outputDir string, m dumpMeta) error {
+	m.DumpedAt = time.Now().UTC()
 
 	data, err := yaml.Marshal(m)
 	if err != nil {

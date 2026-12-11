@@ -84,6 +84,113 @@ To reduce accidental leaks, with `--dump-secrets` dumpall:
 warns about that), so don't use it where the output gets logged. Its
 temporary directories are removed on Ctrl-C, too.
 
+### Backup (`--backup`)
+
+`--backup` makes a dump to restore from (see [Restore](#restore-dumpall-render)):
+
+```terminal
+dumpall --backup --sops-age-recipient age1... --clean-out-dir -o backup
+```
+
+- It includes the Secrets (`--dump-secrets`) and requires them encrypted:
+  `--sops-age-recipient`, or `--sealed-secrets-cert` /
+  `--sealed-secrets-controller`.
+- It fails if a resource type could not be listed (`--strict`); accept known
+  gaps with `--allow-unlisted`.
+- It refuses flags that drop resources or fields a restore needs:
+  `--ignore-config`, `--ignore-config-use-common`, `--skip-owned`. Filters
+  that select what to back up (`--namespaces`, `--kind`,
+  `--exclude-namespaces`, ...) are allowed.
+- `_dumpall_meta.yaml` records `backup: true`.
+
+Objects created by controllers (owned objects) are in the backup; `dumpall
+render` leaves them out when restoring.
+
+### Restore (`dumpall render`)
+
+`dumpall render DIR` writes a dump as one YAML stream for
+`kubectl apply --server-side -f -`. Custom resources need their CRDs
+established, so restore in two steps:
+
+```terminal
+export SOPS_AGE_KEY_FILE=~/.config/sops/age/keys.txt
+dumpall render --crds-only backup | kubectl apply --server-side -f -
+kubectl wait --for condition=established crd --all
+dumpall render --skip-crds backup | kubectl apply --server-side -f -
+```
+
+What render does:
+
+- **Decrypts** the SOPS Secrets (age identities like the sops CLI reads them).
+  SealedSecrets stay SealedSecrets, the controller unseals them; restore its
+  key first, or pass `--sealed-secrets-key` to write Secrets instead. render
+  refuses to write to a terminal: the output contains plaintext Secrets.
+- **Orders** the resources: CRDs, Namespaces, cluster-scoped resources,
+  ServiceAccounts, Secrets, ConfigMaps, RBAC, PVCs, Services, the workloads
+  and custom resources, and last webhooks and APIServices (they would block
+  the other applies until their backends run).
+- **Removes** what the api-server sets or what does not fit a new cluster:
+  `uid`, `resourceVersion`, `creationTimestamp`, `generation`,
+  `managedFields`, `ownerReferences`, `status`, the `clusterIP` of Services,
+  the `nodeName` of Pods, the generated selector of Jobs, the token of
+  service-account-token Secrets, the `uid` in the `claimRef` of
+  PersistentVolumes, the rules of aggregated ClusterRoles.
+- **Leaves out** what Kubernetes or a controller creates again, or what
+  would run again, and counts it on stderr (`--verbose` lists it):
+  - derived objects with a controlling owner reference: Pods, ReplicaSets,
+    ControllerRevisions, Endpoints, EndpointSlices, Leases, cert-manager
+    CertificateRequests, Orders and Challenges, Jobs of a CronJob. Other
+    owned objects hold state (Secrets of operators, CA certificates of
+    Cluster API, Machines, ...): they are kept without the owner reference,
+    and their controller adopts them again.
+  - finished Jobs and Pods (Complete, Failed, Succeeded): they would run
+    again.
+  - runtime state: Nodes and CSINodes, metrics, Events, IPAddresses (Service
+    IP allocations), k3s ETCDSnapshotFiles.
+  - what the control plane or installer of a cluster creates: RBAC and API
+    Priority and Fairness defaults of the api-server, APIServices of built-in
+    and CRD groups, the ServiceCIDR `kubernetes`, the Service
+    `default/kubernetes`, `kube-root-ca.crt`, kubeadm ConfigMaps
+    (`kubeadm-config`, `cluster-info`, `kube-proxy`, `kubelet-config`),
+    `extension-apiserver-authentication`, bootstrap tokens, k3s node
+    passwords and serving certificates, and objects of the addon manager
+    (`addonmanager.kubernetes.io/mode`). Your own objects in `kube-system`
+    are restored.
+- **Warns** about PersistentVolumes with `reclaimPolicy: Delete` (if the old
+  cluster still runs, both use the same volume) or a `nodeAffinity` (bound to
+  nodes of the old cluster).
+
+It warns if the dump was not made with `--backup` or lacks resource types.
+
+Limits and advice:
+
+- The commands above are for a **new cluster**. Restoring into the **same
+  cluster** (objects deleted by mistake): select what you need with
+  `--namespaces`/`--kind` when making the backup or edit the stream, and
+  expect conflicts with fields owned by Helm or `kubectl apply`.
+  `--force-conflicts` resolves them, but then `kubectl` owns those fields and
+  a later `helm upgrade` conflicts.
+- Webhooks and APIServices are applied last. Pods created before an
+  injecting webhook (Istio, Linkerd, Vault) runs start without the sidecar:
+  `kubectl rollout restart` them. Custom resources whose CRD has a
+  conversion webhook fail while the webhook does not run yet: apply the
+  stream again once it runs.
+- The ownerReferences are removed, so garbage collection of objects that
+  were owned starts again only when their controller adopts them.
+- Services get a new `clusterIP`, also if it was set on purpose.
+- Objects that a new cluster already has, with immutable fields (a
+  StorageClass, CSIDriver, PriorityClass with other values), fail to apply;
+  `kubectl apply` reports them and applies the rest. Check for two default
+  StorageClasses.
+- Sealed Secrets: the controller's key is in the backup, sealed with itself.
+  Keep a copy of the key outside the cluster, or the SealedSecrets cannot be
+  restored. With SOPS, restart a Sealed Secrets controller after restoring
+  its key Secrets.
+- PersistentVolume data is not in a dump; back it up separately (for example
+  with volume snapshots).
+- Write the stream to a file only with `umask 077`: it contains plaintext
+  Secrets.
+
 ### Resource types that cannot be listed (`--strict`)
 
 If dumpall cannot list a resource type (missing RBAC, a broken conversion
@@ -302,12 +409,14 @@ Available Commands:
   diff                      Diff the current cluster state against a local dump
   gendocs                   Generate usage.md from the command tree
   help                      Help about any command
+  render                    Write a dump as one YAML stream to restore it with kubectl apply --server-side
   show-common-ignore-config Print the embedded common ignore config
   top-churn                 Show resources with the highest generation increase rate between two dumps
   version                   Print the version
 
 Flags:
       --allow-unlisted strings             With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP
+      --backup                             A dump to restore from (see 'dumpall render'): implies --dump-secrets and --strict, requires --sops-age-recipient or --sealed-secrets-cert/--sealed-secrets-controller, and refuses --ignore-config, --ignore-config-use-common and --skip-owned
       --clean-out-dir                      Remove out-dir before dumping (only if it contains nothing but *.yaml files)
       --comment string                     Additional comment line to add at the top of each output YAML file
       --context string                     The kubeconfig context to use (default: current-context)
