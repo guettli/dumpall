@@ -84,6 +84,43 @@ To reduce accidental leaks, with `--dump-secrets` dumpall:
 warns about that), so don't use it where the output gets logged. Its
 temporary directories are removed on Ctrl-C, too.
 
+### Resource types that cannot be listed (`--strict`)
+
+If dumpall cannot list a resource type (missing RBAC, a broken conversion
+webhook, an aggregated API like metrics-server that is down), the dump lacks
+all resources of that type. dumpall writes the rest and prints a warning on
+stderr, even with `--quiet`:
+
+```text
+Warning: 1 resource type could not be listed, the dump lacks their resources:
+  objectstores.barmancloud.cnpg.io: objectstores.barmancloud.cnpg.io is forbidden: ...
+```
+
+For backups and cron jobs use `--strict`: dumpall still writes the dump, but
+exits with an error, so the gap does not go unnoticed. Accept known gaps with
+`--allow-unlisted`, globs in the `RESOURCE.GROUP` format of RBAC (core types
+have no group: `endpoints`). If the discovery of a whole API group fails, the
+group is reported as `*.GROUP`:
+
+```terminal
+dumpall --strict --allow-unlisted '*.metrics.k8s.io' --clean-out-dir -o out
+```
+
+With `--quiet`, allowed types are not printed.
+
+- The types that could not be listed are recorded in `_dumpall_meta.yaml`
+  (`unlisted:`), so the gap stays visible after the output is gone.
+- `--strict` checks the exit code after writing. With `--clean-out-dir` the
+  previous dump is already replaced, so check the exit code before you commit
+  the dump to git.
+- `dumpall diff` does not show the resources of a type the cluster side
+  cannot list as "deleted from cluster"; the skip summary lists them with the
+  reason `type could not be listed from the cluster`.
+- If the discovery of an API group fails, dumpall does not know its kinds, so
+  the group counts even if `--kind`, `--namespaces` or the ignore config would
+  skip all of it (for example `*.metrics.k8s.io` with the common config, which
+  skips PodMetrics and NodeMetrics). Allow it with `--allow-unlisted`.
+
 ### Encrypted secrets (SOPS + age)
 
 With `--sops-age-recipient`, dumpall encrypts the values of Secrets with
@@ -265,6 +302,7 @@ Available Commands:
   version                   Print the version
 
 Flags:
+      --allow-unlisted strings             With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP
       --clean-out-dir                      Remove out-dir before dumping (only if it contains nothing but *.yaml files)
       --comment string                     Additional comment line to add at the top of each output YAML file
       --context string                     The kubeconfig context to use (default: current-context)
@@ -288,6 +326,7 @@ Flags:
       --skip-name-glob string              Skip resources where metadata.name matches this glob (e.g. 'foo-*' skips names starting with 'foo-')
   -O, --skip-owned                         Skip resources that have an owner reference, controlling or not (e.g., Pods owned by a ReplicaSet, RoleBindings of a Strimzi Kafka), or that Kubernetes autogenerates from other resources (e.g., aggregated ClusterRoles)
       --sops-age-recipient sops decrypt    With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). sops decrypt reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes
+      --strict                             Exit with an error if a resource type could not be listed (missing RBAC, broken aggregated API, ...), after writing the dump. Without --strict a warning is printed
 
 Use "dumpall [command] --help" for more information about a command.
 ```

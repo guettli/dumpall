@@ -34,6 +34,7 @@ GOBIN=$work go install "github.com/guettli/kubenorm@$kubenorm_version"
 
 openssl genrsa -out "$work/sa.key" 2048 2>/dev/null
 echo "e2e-token,admin,admin,system:masters" >"$work/tokens.csv"
+echo "e2e-limited-token,limited,limited" >>"$work/tokens.csv"
 
 "$bin/etcd" --data-dir "$work/etcd" \
 	--listen-client-urls http://127.0.0.1:23790 --advertise-client-urls http://127.0.0.1:23790 \
@@ -42,7 +43,7 @@ etcd_pid=$!
 
 "$bin/kube-apiserver" --etcd-servers http://127.0.0.1:23790 \
 	--bind-address 127.0.0.1 --secure-port 26443 --cert-dir "$work/certs" \
-	--token-auth-file "$work/tokens.csv" --authorization-mode AlwaysAllow \
+	--token-auth-file "$work/tokens.csv" --authorization-mode RBAC \
 	--service-account-issuer https://kubernetes.default.svc \
 	--service-account-key-file "$work/sa.key" --service-account-signing-key-file "$work/sa.key" \
 	--service-cluster-ip-range 10.0.0.0/24 >"$work/apiserver.log" 2>&1 &
@@ -53,8 +54,8 @@ cat >"$KUBECONFIG" <<-YAML
 	apiVersion: v1
 	kind: Config
 	clusters: [{name: e2e, cluster: {server: "https://127.0.0.1:26443", insecure-skip-tls-verify: true}}]
-	users: [{name: admin, user: {token: e2e-token}}]
-	contexts: [{name: e2e, context: {cluster: e2e, user: admin}}]
+	users: [{name: admin, user: {token: e2e-token}}, {name: limited, user: {token: e2e-limited-token}}]
+	contexts: [{name: e2e, context: {cluster: e2e, user: admin}}, {name: limited, context: {cluster: e2e, user: limited}}]
 	current-context: e2e
 YAML
 kubectl() { "$bin/kubectl" "$@"; }
@@ -314,5 +315,56 @@ if dumpall -o "$work/collide" --kind ClusterRole --name-regex '^e2e.x$' 2>"$work
 	fail "dump with colliding file names succeeded"
 fi
 grep -q 'two resources map to the same file' "$work/collide.log" || { cat "$work/collide.log"; fail "unexpected error"; }
+kubectl delete clusterrole 'e2e:x' 'e2e_x' >/dev/null
+
+echo "--- resource types that cannot be listed: warning, --strict, --allow-unlisted"
+# The user limited may list the core group only, every other type is forbidden.
+kubectl create clusterrole e2e-core-reader --verb list --resource '*' >/dev/null
+kubectl create clusterrolebinding e2e-core-reader --clusterrole e2e-core-reader --user limited >/dev/null
+dumpall --context limited -o "$work/limited" 2>"$work/limited.log" || { cat "$work/limited.log"; fail "dump without --strict failed"; }
+grep -q '^  deployments.apps: ' "$work/limited.log" || { cat "$work/limited.log"; fail "forbidden type not reported"; }
+[ -f "$work/limited/dumpall-e2e/ConfigMap/app-config.yaml" ] || fail "limited: core resources missing"
+if dumpall --context limited --strict -o "$work/limited-strict" 2>"$work/limited-strict.log"; then
+	fail "--strict succeeded although types could not be listed"
+fi
+grep -q 'Error: --strict: ' "$work/limited-strict.log" || { cat "$work/limited-strict.log"; fail "--strict: unexpected error"; }
+[ -f "$work/limited-strict/_dumpall_meta.yaml" ] || fail "--strict: the dump was not written"
+"$work/dumpall" --context limited --strict --allow-unlisted '*.*' -o "$work/limited-allowed" 2>"$work/limited-allowed.log" >/dev/null ||
+	{ cat "$work/limited-allowed.log"; fail "--allow-unlisted '*.*' did not allow the non-core types"; }
+grep -q '(allowed by --allow-unlisted)' "$work/limited-allowed.log" || fail "allowed types not reported"
+dumpall --context limited --strict --allow-unlisted '*.*' -o "$work/limited-quiet" 2>"$work/limited-quiet.log" || fail "--quiet --allow-unlisted failed"
+[ ! -s "$work/limited-quiet.log" ] || { cat "$work/limited-quiet.log"; fail "--quiet printed allowed types"; }
+grep -q '^ *- deployments.apps$' "$work/limited/_dumpall_meta.yaml" || { cat "$work/limited/_dumpall_meta.yaml"; fail "unlisted types not in _dumpall_meta.yaml"; }
+echo "--- diff: a type the cluster side cannot list is not 'deleted from cluster'"
+dumpall -o "$work/full" -n dumpall-e2e
+[ -f "$work/full/dumpall-e2e/apps_Deployment/app.yaml" ] || fail "test setup: no Deployment in the full dump"
+dumpall --context limited diff -n dumpall-e2e "$work/full" >"$work/limited-diff.out" 2>"$work/limited-diff.log" ||
+	{ cat "$work/limited-diff.out" "$work/limited-diff.log"; fail "diff with unlisted types found differences"; }
+grep -q 'type could not be listed from the cluster' "$work/limited-diff.log" || { cat "$work/limited-diff.log"; fail "diff: unlisted types not in the skip summary"; }
+if dumpall --strict --allow-unlisted '[' -o "$work/badglob" 2>/dev/null; then
+	fail "invalid --allow-unlisted glob accepted"
+fi
+
+echo "--- a broken aggregated API fails only its group"
+kubectl apply -f - >/dev/null <<-YAML
+	apiVersion: apiregistration.k8s.io/v1
+	kind: APIService
+	metadata:
+	  name: v1.broken.example.com
+	spec:
+	  group: broken.example.com
+	  version: v1
+	  service: {namespace: default, name: does-not-exist}
+	  groupPriorityMinimum: 100
+	  versionPriority: 100
+	  insecureSkipTLSVerify: true
+YAML
+dumpall -o "$work/broken" 2>"$work/broken.log" || { cat "$work/broken.log"; fail "broken aggregated API failed the dump"; }
+grep -q '^  \*\.broken\.example\.com: ' "$work/broken.log" || { cat "$work/broken.log"; fail "failed discovery not reported"; }
+[ -f "$work/broken/dumpall-e2e/ConfigMap/app-config.yaml" ] || fail "broken aggregated API: other resources missing"
+! dumpall --strict -o "$work/broken-strict" 2>/dev/null || fail "--strict ignored the failed discovery"
+dumpall --strict --allow-unlisted '*.broken.example.com' -o "$work/broken-allowed" ||
+	fail "--allow-unlisted '*.broken.example.com' did not allow the failed group"
+kubectl delete apiservice v1.broken.example.com >/dev/null
 
 echo "ok (kubenorm $kubenorm_version)"
