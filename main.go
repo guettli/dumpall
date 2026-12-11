@@ -81,9 +81,14 @@ type dumpMeta struct {
 type options struct {
 	// norm caches the normalize options once the CRDs of the cluster are
 	// known, see loadCRDs.
-	norm                *normalize.Options
-	outputDir           string
-	quiet               bool
+	norm      *normalize.Options
+	outputDir string
+	quiet     bool
+	// strict: fail if a resource type could not be listed, except those
+	// matching allowUnlisted; unlisted collects them (see reportUnlisted).
+	strict              bool
+	allowUnlisted       []string
+	unlisted            []unlistedType
 	dumpSecrets         bool
 	secretsAsStringData bool
 	sopsRecipients      []string
@@ -179,6 +184,7 @@ type gvrListJob struct {
 type processingEvent struct {
 	writtenFile string
 	logMessage  string
+	unlisted    *unlistedType
 	err         error
 }
 
@@ -301,6 +307,8 @@ use kubenorm directly.`,
 
 	rootCmd.Flags().VarP((*dirValue)(&opts.outputDir), "out-dir", "o", "Output directory (must not exist)")
 	rootCmd.Flags().BoolVarP(&opts.quiet, "quiet", "q", false, "Quiet, suppress output")
+	rootCmd.Flags().BoolVar(&opts.strict, "strict", false, "Exit with an error if a resource type could not be listed (missing RBAC, broken aggregated API, ...), after writing the dump. Without --strict a warning is printed")
+	rootCmd.Flags().StringSliceVar(&opts.allowUnlisted, "allow-unlisted", nil, "With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP")
 	rootCmd.Flags().BoolVarP(&opts.dumpSecrets, "dump-secrets", "s", false, "Dump secrets (disabled by default)")
 	rootCmd.Flags().BoolVar(&opts.secretsAsStringData, "secrets-as-stringdata", true, "With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data")
 	rootCmd.Flags().StringSliceVar(&opts.sopsRecipients, "sops-age-recipient", nil, "With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). `sops decrypt` reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes")
@@ -398,6 +406,11 @@ func buildGendocsCmd() *cobra.Command {
 }
 
 func finalizeOpts(opts *options) error {
+	err := validateAllowUnlisted(opts.allowUnlisted)
+	if err != nil {
+		return err
+	}
+
 	namespaceFilter, err := normalize.ParseNamespacesCSV(opts.namespacesCSV)
 	if err != nil {
 		return fmt.Errorf("parsing --namespaces: %w", err)
@@ -584,7 +597,11 @@ func runDump(opts *options) error {
 		return fmt.Errorf("failed to create discovery client: %w", err)
 	}
 
+	// A broken aggregated API (e.g. metrics-server down) fails only its
+	// group; the other groups are dumped.
 	resourceList, err := discoveryClient.ServerPreferredResources()
+
+	opts.unlisted, err = discoveryFailures(err)
 	if err != nil {
 		return fmt.Errorf("failed to discover resources: %w", err)
 	}
@@ -612,7 +629,12 @@ func runDump(opts *options) error {
 		return fmt.Errorf("failed to create output directory: %w", err)
 	}
 
-	return writeDumpMeta(opts.outputDir, config.Host, sealedCert)
+	err = writeDumpMeta(opts.outputDir, config.Host, sealedCert)
+	if err != nil {
+		return err
+	}
+
+	return reportUnlisted(os.Stderr, opts.unlisted, opts.allowUnlisted, opts.strict, opts.quiet)
 }
 
 var errDiffsFound = errors.New("differences found")
@@ -1496,7 +1518,7 @@ func readFromAPIServer(client dynamic.Interface, resourceList []*meta.APIResourc
 				err := enqueueGVRItems(client, job, opts, writeJobs)
 				if err != nil {
 					events <- processingEvent{
-						logMessage: fmt.Sprintf("INFO: skipping resource type %q: Failed to process resource %q %s: %v", job.resourceName, job.groupVersion, job.resourceName, err),
+						unlisted: &unlistedType{name: resourceTypeName(job.gvr.GroupResource()), err: err},
 					}
 				}
 			}
@@ -1838,6 +1860,8 @@ func consumeProcessingEvents(events <-chan processingEvent, opts *options) (int6
 			if firstErr == nil {
 				firstErr = event.err
 			}
+		case event.unlisted != nil:
+			opts.unlisted = append(opts.unlisted, *event.unlisted)
 		case event.logMessage != "":
 			fmt.Println(event.logMessage)
 		case event.writtenFile != "":
