@@ -1462,6 +1462,53 @@ func TestReadYAMLFrom_UnlistedRowsKeepRealCounts(t *testing.T) {
 	}
 }
 
+func TestReadYAMLFrom_GeneratedEndpointsUncounted(t *testing.T) {
+	t.Parallel()
+
+	slice := "apiVersion: discovery.k8s.io/v1\nkind: EndpointSlice\naddressType: IPv4\nmetadata:\n  name: %s\n  namespace: %s\n" +
+		"  labels: {%s}\n  ownerReferences:\n  - {apiVersion: v1, kind: Service, name: s, uid: u}\n"
+
+	for _, tc := range []struct {
+		name, namespace, labels string
+		uncounted               bool
+	}{
+		{"generated", "demo", "endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io", true},
+		{"kubernetes", "default", "", true},
+		{"hand-written", "demo", "app: x", false},
+	} {
+		inputDir := t.TempDir()
+
+		err := os.WriteFile(filepath.Join(inputDir, "slice.yaml"), []byte(fmt.Sprintf(slice, tc.name, tc.namespace, tc.labels)), 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		newOpts := func(dir string) *options {
+			return finalizedOpts(t, &options{outputDir: filepath.Join(t.TempDir(), dir), quiet: true, ignoreConfigUseCommon: true, skipOwned: true})
+		}
+
+		skips := normalize.NewSkipCounts("old", "new")
+		cluster := newOpts("cluster")
+		cluster.skips, cluster.skipColumn = skips, 1
+		cluster.listedKinds = &kindSet{}
+		cluster.listedKinds.add(schema.GroupKind{Group: "discovery.k8s.io", Kind: "EndpointSlice"})
+
+		dump := newOpts("dump")
+		dump.skips, dump.skipColumn = skips, 0
+		dump.clusterSide = cluster
+
+		err = readYAMLFrom(inputDir, dump)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rows := skips.Rows()
+		if len(rows) != 1 || rows[0].Uncounted[1] != tc.uncounted {
+			t.Errorf("%s: got %+v, want uncounted %v on the cluster side", tc.name, rows, tc.uncounted)
+		}
+	}
+}
+
 func TestRunDiffCore_SkipSummarySides(t *testing.T) {
 	t.Parallel()
 

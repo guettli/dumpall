@@ -469,7 +469,8 @@ dumpall does not fetch some resources from the api-server at all: the kinds
 that `--kind`, a `skipResources` rule for a whole kind or its built-in list
 (ReplicaSets, Leases, Events, ...) excludes, the Secrets without
 `--dump-secrets`, and the resources in the namespaces of
-`--exclude-namespaces` (field selector). The cluster side cannot count them,
+`--exclude-namespaces` (field selector), and EndpointSlices and Endpoints that
+Kubernetes generates (label selector). The cluster side cannot count them,
 so it shows `-` for those rows. On the dump side these filters run per
 resource, so they are counted there.
 `--no-skip-summary` hides the summary.

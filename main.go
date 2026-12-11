@@ -28,6 +28,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
@@ -64,10 +65,15 @@ var toSkip = map[string][]string{
 // The same holds for Endpoints: the endpoints controller generates them for
 // Services with a selector and labels them since Kubernetes 1.33. Older
 // clusters don't set the label, see generatedEndpointsFilter.
+const (
+	resourceEndpointSlices = "endpointslices"
+	resourceEndpoints      = "endpoints"
+)
+
 var labelSelectors = map[string]string{
-	"endpointslices": "endpointslice.kubernetes.io/managed-by notin " +
+	resourceEndpointSlices: "endpointslice.kubernetes.io/managed-by notin " +
 		"(endpointslice-controller.k8s.io,endpointslicemirroring-controller.k8s.io)",
-	"endpoints": "endpoints.kubernetes.io/managed-by!=endpoint-controller",
+	resourceEndpoints: "endpoints.kubernetes.io/managed-by!=endpoint-controller",
 }
 
 type dumpMeta struct {
@@ -1658,7 +1664,39 @@ func (o *options) countsSkip(skip normalize.Skip, item *unstructured.Unstructure
 		return false
 	}
 
+	if droppedByAPIServer(item, gk) {
+		return false
+	}
+
 	return !isNamespaced || !strings.HasPrefix(skip.Reason, "excludeNamespaces") || o.unfilteredKinds.has(gk)
+}
+
+// labelSelectorKinds maps the resources of labelSelectors to their kind.
+var labelSelectorKinds = map[schema.GroupKind]string{
+	{Group: "discovery.k8s.io", Kind: "EndpointSlice"}: resourceEndpointSlices,
+	{Kind: "Endpoints"}: resourceEndpoints,
+}
+
+// droppedByAPIServer tells whether a dump from the api-server never sees
+// item, although it lists the kind: the label selector of labelSelectors
+// excludes it (generated EndpointSlices and Endpoints), or it belongs to
+// the Service default/kubernetes, which enqueueGVRItems drops uncounted.
+func droppedByAPIServer(item *unstructured.Unstructured, gk schema.GroupKind) bool {
+	resource, ok := labelSelectorKinds[gk]
+	if !ok {
+		return false
+	}
+
+	if isKubernetesService(item) {
+		return true
+	}
+
+	selector, err := labels.Parse(labelSelectors[resource])
+	if err != nil {
+		return false
+	}
+
+	return !selector.Matches(labels.Set(item.GetLabels()))
 }
 
 // countUnlisted marks the counts of the cluster side (clusterSide) as not
@@ -1713,10 +1751,10 @@ func resolveExcludeNamespaceFieldSelector(client dynamic.Interface, opts *option
 }
 
 var (
-	endpointsGVR = schema.GroupVersionResource{Version: "v1", Resource: "endpoints"}
+	endpointsGVR = schema.GroupVersionResource{Version: "v1", Resource: resourceEndpoints}
 	servicesGVR  = schema.GroupVersionResource{Version: "v1", Resource: "services"}
 
-	endpointSlicesGR = schema.GroupResource{Group: "discovery.k8s.io", Resource: "endpointslices"}
+	endpointSlicesGR = schema.GroupResource{Group: "discovery.k8s.io", Resource: resourceEndpointSlices}
 
 	// kubernetesService: the api-server reconciles the Endpoints and the
 	// EndpointSlice of the Service default/kubernetes itself. The
