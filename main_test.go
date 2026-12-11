@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -1462,6 +1463,69 @@ func TestReadYAMLFrom_UnlistedRowsKeepRealCounts(t *testing.T) {
 	}
 }
 
+func TestReadYAMLFrom_GeneratedEndpointsUncounted(t *testing.T) {
+	t.Parallel()
+
+	slice := "apiVersion: discovery.k8s.io/v1\nkind: EndpointSlice\naddressType: IPv4\nmetadata:\n  name: %s\n  namespace: %s\n  labels: {%s}\n"
+	endpoints := "apiVersion: v1\nkind: Endpoints\nmetadata:\n  name: %s\n  namespace: %s\n  labels: {%s}\n"
+	leader := "apiVersion: v1\nkind: Endpoints\nmetadata:\n  name: lock\n  namespace: demo\n  annotations: {control-plane.alpha.kubernetes.io/leader: x}\n"
+
+	for _, tc := range []struct {
+		name, doc string
+		generated bool
+	}{
+		{"slice-controller", fmt.Sprintf(slice, "a", "demo", "endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io"), true},
+		{"slice-mirroring", fmt.Sprintf(slice, "a", "demo", "endpointslice.kubernetes.io/managed-by: endpointslicemirroring-controller.k8s.io"), true},
+		{"slice-kubernetes", fmt.Sprintf(slice, "kubernetes", "default", ""), true},
+		{"slice-other-controller", fmt.Sprintf(slice, "a", "demo", "endpointslice.kubernetes.io/managed-by: cilium"), false},
+		{"endpoints-controller", fmt.Sprintf(endpoints, "a", "demo", "endpoints.kubernetes.io/managed-by: endpoint-controller"), true},
+		{"endpoints-kubernetes", fmt.Sprintf(endpoints, "kubernetes", "default", ""), true},
+		{"endpoints-leader-lock", leader, true},
+		{"endpoints-hand-written", fmt.Sprintf(endpoints, "db", "demo", "app: db"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			inputDir := t.TempDir()
+
+			err := os.WriteFile(filepath.Join(inputDir, "doc.yaml"), []byte(tc.doc), 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			newOpts := func(dir string) *options {
+				return finalizedOpts(t, &options{outputDir: filepath.Join(t.TempDir(), dir), quiet: true})
+			}
+
+			skips := normalize.NewSkipCounts("old", "new")
+			cluster := newOpts("cluster")
+			cluster.skips, cluster.skipColumn = skips, 1
+
+			dump := newOpts("dump")
+			dump.skips, dump.skipColumn = skips, 0
+			dump.clusterSide = cluster
+
+			err = readYAMLFrom(inputDir, dump)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rows := skips.Rows()
+			if !tc.generated {
+				if len(rows) != 0 {
+					t.Fatalf("expected the resource kept, got %+v", rows)
+				}
+
+				return
+			}
+
+			if len(rows) != 1 || rows[0].Reason != skipReasonGenerated || rows[0].Counts[0] != 1 || !rows[0].Uncounted[1] {
+				t.Fatalf("expected one %q row, uncounted on the cluster side, got %+v", skipReasonGenerated, rows)
+			}
+		})
+	}
+}
+
 func TestRunDiffCore_SkipSummarySides(t *testing.T) {
 	t.Parallel()
 
@@ -1499,5 +1563,135 @@ func TestRunDiffCore_SkipSummarySides(t *testing.T) {
 	err = runDiffCore(diffOpts{readYamlFrom: newDir, quiet: true, summaryOut: &summary, noSkipSummary: true}, oldDir)
 	if err != nil || summary.Len() != 0 {
 		t.Fatalf("expected no summary with --no-skip-summary, got %v:\n%s", err, summary.String())
+	}
+}
+
+func TestCheckNoPlaintextCredentials(t *testing.T) {
+	t.Parallel()
+
+	deployment := func(name, value string) map[string]any {
+		return map[string]any{
+			"apiVersion": "apps/v1", "kind": "Deployment",
+			"metadata": map[string]any{"name": "web", "namespace": "demo"},
+			"spec": map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []any{
+				map[string]any{"name": "app", "env": []any{map[string]any{"name": name, "value": value}}},
+			}}}},
+		}
+	}
+
+	err := checkNoPlaintextCredentials(deployment("DB_PASSWORD", "fixture-not-a-real-password"))
+	if err == nil || !strings.Contains(err.Error(), "spec.template.spec.containers[0].env[0].value") ||
+		!errors.Is(err, errPlaintextCredentials) || strings.Contains(err.Error(), "fixture-not-a-real-password") {
+		t.Fatalf("expected an error naming the field, not the value, got %v", err)
+	}
+
+	tiller := map[string]any{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]any{"name": "app.v1", "namespace": "kube-system", "labels": map[string]any{"OWNER": "TILLER", "NAME": "app"}},
+		"data":     map[string]any{"release": "H4sIfixture"},
+	}
+
+	err = checkNoPlaintextCredentials(tiller)
+	if err == nil || !strings.Contains(err.Error(), "data.release") {
+		t.Fatalf("expected the Helm release to be reported, got %v", err)
+	}
+
+	obj := deployment("LOG_LEVEL", "debug")
+
+	err = checkNoPlaintextCredentials(obj)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+
+	// The object itself is not changed.
+	withCredential := deployment("DB_PASSWORD", "fixture-kept")
+
+	err = checkNoPlaintextCredentials(withCredential)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+
+	if got := fmt.Sprint(withCredential["spec"]); !strings.Contains(got, "fixture-kept") {
+		t.Fatalf("object changed: %s", got)
+	}
+}
+
+func TestLabelSelectorsParse(t *testing.T) {
+	t.Parallel()
+
+	for resource, selector := range labelSelectors {
+		_, err := labels.Parse(selector)
+		if err != nil {
+			t.Errorf("%s: %v", resource, err)
+		}
+	}
+}
+
+func TestConsumeProcessingEvents_AllCredentialErrors(t *testing.T) {
+	t.Parallel()
+
+	events := make(chan processingEvent, 3)
+	for _, event := range []processingEvent{
+		{err: fmt.Errorf("out/b.yaml: %w: data.release", errPlaintextCredentials)},
+		{err: fmt.Errorf("out/a.yaml: %w: env[0].value", errPlaintextCredentials)},
+		{writtenFile: "out/c.yaml"},
+	} {
+		events <- event
+	}
+
+	close(events)
+
+	count, err := consumeProcessingEvents(events, &options{quiet: true})
+	if count != 1 || err == nil {
+		t.Fatalf("got %d, %v", count, err)
+	}
+
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "2 resources hold credentials") || !strings.Contains(msg, "removeFields") ||
+		strings.Index(msg, "out/a.yaml") > strings.Index(msg, "out/b.yaml") {
+		t.Fatalf("expected both files, sorted, and the way out:\n%s", msg)
+	}
+
+	events = make(chan processingEvent, 1)
+	events <- processingEvent{err: fmt.Errorf("out/a.yaml: %w: env[0].value", errPlaintextCredentials)}
+
+	close(events)
+
+	_, err = consumeProcessingEvents(events, &options{quiet: true, backup: true})
+	if err == nil || strings.Contains(err.Error(), "--ignore-config") {
+		t.Fatalf("--backup refuses --ignore-config, got %v", err)
+	}
+}
+
+func TestWriteYAML_PlaintextCredentialsWithSOPS(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cm := func() map[string]any {
+		return map[string]any{
+			"apiVersion": "v1", "kind": "ConfigMap",
+			"metadata": map[string]any{"name": "c", "namespace": "demo"},
+			"data":     map[string]any{"url": "postgres://app:fixture-pw@db/app"}, //nolint:gosec // test fixture, not a credential
+		}
+	}
+
+	// With SOPS: an error, no file.
+	withSOPS := &options{outputDir: dir, quiet: true, dumpSecrets: true, sopsRecipients: []string{"age1fixture"}}
+	path := filepath.Join(dir, "c.yaml")
+
+	err := writeYAML(path, cm(), withSOPS)
+	if !errors.Is(err, errPlaintextCredentials) || !strings.Contains(err.Error(), path) {
+		t.Fatalf("expected the credential error, got %v", err)
+	}
+
+	_, statErr := os.Stat(path)
+	if !os.IsNotExist(statErr) {
+		t.Fatalf("file written: %v", statErr)
+	}
+
+	// Without encryption (-s alone) dumpall writes it, as before.
+	err = writeYAML(path, cm(), &options{outputDir: dir, quiet: true, dumpSecrets: true})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
