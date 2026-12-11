@@ -135,17 +135,61 @@ What render does:
   the `nodeName` of Pods, the generated selector of Jobs, the token of
   service-account-token Secrets, the `uid` in the `claimRef` of
   PersistentVolumes, the rules of aggregated ClusterRoles.
-- **Leaves out** what Kubernetes or a controller creates again, and counts it
-  on stderr: resources with a controlling owner reference (Pods of a
-  ReplicaSet, ReplicaSets of a Deployment, ...), Nodes and CSINodes, metrics,
-  RBAC and API Priority and Fairness defaults of the api-server, APIServices
-  of built-in and CRD groups, IPAddresses (Service IP allocations), the
-  ServiceCIDR `kubernetes`, k3s ETCDSnapshotFiles, `kube-root-ca.crt` and the
-  Service `default/kubernetes`.
+- **Leaves out** what Kubernetes or a controller creates again, or what
+  would run again, and counts it on stderr (`--verbose` lists it):
+  - derived objects with a controlling owner reference: Pods, ReplicaSets,
+    ControllerRevisions, Endpoints, EndpointSlices, Leases, cert-manager
+    CertificateRequests, Orders and Challenges, Jobs of a CronJob. Other
+    owned objects hold state (Secrets of operators, CA certificates of
+    Cluster API, Machines, ...): they are kept without the owner reference,
+    and their controller adopts them again.
+  - finished Jobs and Pods (Complete, Failed, Succeeded): they would run
+    again.
+  - runtime state: Nodes and CSINodes, metrics, Events, IPAddresses (Service
+    IP allocations), k3s ETCDSnapshotFiles.
+  - what the control plane or installer of a cluster creates: RBAC and API
+    Priority and Fairness defaults of the api-server, APIServices of built-in
+    and CRD groups, the ServiceCIDR `kubernetes`, the Service
+    `default/kubernetes`, `kube-root-ca.crt`, kubeadm ConfigMaps
+    (`kubeadm-config`, `cluster-info`, `kube-proxy`, `kubelet-config`),
+    `extension-apiserver-authentication`, bootstrap tokens, k3s node
+    passwords and serving certificates, and objects of the addon manager
+    (`addonmanager.kubernetes.io/mode`). Your own objects in `kube-system`
+    are restored.
+- **Warns** about PersistentVolumes with `reclaimPolicy: Delete` (if the old
+  cluster still runs, both use the same volume) or a `nodeAffinity` (bound to
+  nodes of the old cluster).
 
 It warns if the dump was not made with `--backup` or lacks resource types.
-PersistentVolume data is not in a dump; back it up separately (for example
-with volume snapshots).
+
+Limits and advice:
+
+- The commands above are for a **new cluster**. Restoring into the **same
+  cluster** (objects deleted by mistake): select what you need with
+  `--namespaces`/`--kind` when making the backup or edit the stream, and
+  expect conflicts with fields owned by Helm or `kubectl apply`.
+  `--force-conflicts` resolves them, but then `kubectl` owns those fields and
+  a later `helm upgrade` conflicts.
+- Webhooks and APIServices are applied last. Pods created before an
+  injecting webhook (Istio, Linkerd, Vault) runs start without the sidecar:
+  `kubectl rollout restart` them. Custom resources whose CRD has a
+  conversion webhook fail while the webhook does not run yet: apply the
+  stream again once it runs.
+- The ownerReferences are removed, so garbage collection of objects that
+  were owned starts again only when their controller adopts them.
+- Services get a new `clusterIP`, also if it was set on purpose.
+- Objects that a new cluster already has, with immutable fields (a
+  StorageClass, CSIDriver, PriorityClass with other values), fail to apply;
+  `kubectl apply` reports them and applies the rest. Check for two default
+  StorageClasses.
+- Sealed Secrets: the controller's key is in the backup, sealed with itself.
+  Keep a copy of the key outside the cluster, or the SealedSecrets cannot be
+  restored. With SOPS, restart a Sealed Secrets controller after restoring
+  its key Secrets.
+- PersistentVolume data is not in a dump; back it up separately (for example
+  with volume snapshots).
+- Write the stream to a file only with `umask 077`: it contains plaintext
+  Secrets.
 
 ### Resource types that cannot be listed (`--strict`)
 

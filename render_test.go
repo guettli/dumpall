@@ -56,8 +56,15 @@ data: {k: v}`,
 		},
 		{
 			name:    "service account token",
-			in:      "apiVersion: v1\nkind: Secret\nmetadata: {name: t, namespace: n}\ntype: kubernetes.io/service-account-token\ndata: {token: abc}",
-			notWant: []string{"token: abc"},
+			in:      "apiVersion: v1\nkind: Secret\nmetadata: {name: t, namespace: n, annotations: {kubernetes.io/service-account.name: ci, kubernetes.io/service-account.uid: old}}\ntype: kubernetes.io/service-account-token\ndata: {token: abc}",
+			want:    []string{"kubernetes.io/service-account.name: ci"},
+			notWant: []string{"token: abc", "service-account.uid"},
+		},
+		{
+			name:    "PVC selected node",
+			in:      "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: c, namespace: n, annotations: {volume.kubernetes.io/selected-node: old-node, keep: me}}",
+			want:    []string{"keep: me"},
+			notWant: []string{"selected-node"},
 		},
 		{
 			name: "Job selector",
@@ -121,7 +128,22 @@ func TestLeaveOutReason(t *testing.T) {
 	}{
 		{"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: n}", false},
 		{"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: kube-root-ca.crt, namespace: n}", true},
-		{"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: n, ownerReferences: [{kind: X, name: x, uid: u, controller: true}]}", true},
+		// Owned: only derived kinds are left out, state (Secrets, ...) is kept.
+		{"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: n, ownerReferences: [{kind: X, name: x, uid: u, controller: true}]}", false},
+		{"apiVersion: v1\nkind: Secret\nmetadata: {name: cluster-ca, namespace: n, ownerReferences: [{kind: KubeadmControlPlane, name: x, uid: u, controller: true}]}", false},
+		{"apiVersion: v1\nkind: Pod\nmetadata: {name: p, namespace: n, ownerReferences: [{kind: ReplicaSet, name: x, uid: u, controller: true}]}", true},
+		{"apiVersion: v1\nkind: Pod\nmetadata: {name: p, namespace: n}\nstatus: {phase: Running}", false},
+		{"apiVersion: v1\nkind: Pod\nmetadata: {name: p, namespace: n}\nstatus: {phase: Succeeded}", true},
+		{"apiVersion: apps/v1\nkind: ReplicaSet\nmetadata: {name: r, namespace: n, ownerReferences: [{kind: Deployment, name: x, uid: u, controller: true}]}", true},
+		{"apiVersion: batch/v1\nkind: Job\nmetadata: {name: j, namespace: n, ownerReferences: [{kind: CronJob, name: x, uid: u, controller: true}]}", true},
+		{"apiVersion: batch/v1\nkind: Job\nmetadata: {name: j, namespace: n}\nstatus: {conditions: [{type: Complete, status: \"True\"}]}", true},
+		{"apiVersion: batch/v1\nkind: Job\nmetadata: {name: j, namespace: n}\nstatus: {active: 1}", false},
+		{"apiVersion: coordination.k8s.io/v1\nkind: Lease\nmetadata: {name: node1, namespace: kube-node-lease}", true},
+		{"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: kubeadm-config, namespace: kube-system}", true},
+		{"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: my-config, namespace: kube-system}", false},
+		{"apiVersion: v1\nkind: Secret\nmetadata: {name: bootstrap-token-abc, namespace: kube-system}\ntype: bootstrap.kubernetes.io/token", true},
+		{"apiVersion: v1\nkind: Secret\nmetadata: {name: node1.node-password.k3s, namespace: kube-system}", true},
+		{"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: kube-system, labels: {addonmanager.kubernetes.io/mode: Reconcile}}", true},
 		{"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: n, ownerReferences: [{kind: X, name: x, uid: u}]}", false},
 		{"apiVersion: v1\nkind: Node\nmetadata: {name: n1}", true},
 		{"apiVersion: metrics.k8s.io/v1beta1\nkind: PodMetrics\nmetadata: {name: p, namespace: n}", true},
@@ -206,5 +228,21 @@ func TestRunRenderOrder(t *testing.T) {
 	err = runRender(renderOpts{out: &out, summaryOut: &summary, crdsOnly: true, skipCRDs: true}, dir)
 	if err == nil {
 		t.Error("--crds-only with --skip-crds accepted")
+	}
+}
+
+func TestRestoreWarning(t *testing.T) {
+	t.Parallel()
+
+	pv := mustDecode(t, "apiVersion: v1\nkind: PersistentVolume\nmetadata: {name: pv}\nspec: {persistentVolumeReclaimPolicy: Delete, nodeAffinity: {required: {}}}")
+
+	w := restoreWarning(pv)
+	if !strings.Contains(w, "reclaimPolicy Delete") || !strings.Contains(w, "nodeAffinity") {
+		t.Errorf("got %q", w)
+	}
+
+	retain := mustDecode(t, "apiVersion: v1\nkind: PersistentVolume\nmetadata: {name: pv}\nspec: {persistentVolumeReclaimPolicy: Retain}")
+	if w := restoreWarning(retain); w != "" {
+		t.Errorf("Retain: got %q", w)
 	}
 }

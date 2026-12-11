@@ -13,11 +13,12 @@ k8s_version=${K8S_VERSION:-1.37.0}
 repo=$(realpath "$(dirname "$0")/..")
 manifests=$repo/scripts/testdata/files/e2e.yaml
 work=$(mktemp -d)
-etcd_pid='' apiserver_pid=''
+etcd_pid='' apiserver_pid='' fresh_etcd_pid='' fresh_apiserver_pid=''
 cleanup() {
 	# Stop the api-server before etcd, it waits for etcd while shutting down.
-	[ -z "$apiserver_pid" ] || { kill "$apiserver_pid"; wait "$apiserver_pid"; } 2>/dev/null || true
-	[ -z "$etcd_pid" ] || { kill "$etcd_pid"; wait "$etcd_pid"; } 2>/dev/null || true
+	for pid in "$apiserver_pid" "$fresh_apiserver_pid" "$etcd_pid" "$fresh_etcd_pid"; do
+		[ -z "$pid" ] || { kill "$pid"; wait "$pid"; } 2>/dev/null || true
+	done
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -53,9 +54,9 @@ export KUBECONFIG=$work/kubeconfig
 cat >"$KUBECONFIG" <<-YAML
 	apiVersion: v1
 	kind: Config
-	clusters: [{name: e2e, cluster: {server: "https://127.0.0.1:26443", insecure-skip-tls-verify: true}}]
+	clusters: [{name: e2e, cluster: {server: "https://127.0.0.1:26443", insecure-skip-tls-verify: true}}, {name: fresh, cluster: {server: "https://127.0.0.1:26444", insecure-skip-tls-verify: true}}]
 	users: [{name: admin, user: {token: e2e-token}}, {name: limited, user: {token: e2e-limited-token}}]
-	contexts: [{name: e2e, context: {cluster: e2e, user: admin}}, {name: limited, context: {cluster: e2e, user: limited}}]
+	contexts: [{name: e2e, context: {cluster: e2e, user: admin}}, {name: limited, context: {cluster: e2e, user: limited}}, {name: fresh, context: {cluster: fresh, user: admin}}]
 	current-context: e2e
 YAML
 kubectl() { "$bin/kubectl" "$@"; }
@@ -390,9 +391,21 @@ dumpall --strict --allow-unlisted '*.broken.example.com' -o "$work/broken-allowe
 kubectl delete apiservice v1.broken.example.com >/dev/null
 
 echo "--- render: restore a --backup dump"
+# Owned state (an operator's Secret, a CA, ...) is kept, derived objects
+# (ControllerRevisions, Pods, ...) are left out.
 kubectl create configmap owned-by-controller -n dumpall-e2e --from-literal=a=b --dry-run=client -o json |
 	jq '.metadata.ownerReferences=[{apiVersion:"apps/v1",kind:"Deployment",name:"app",uid:"00000000-0000-0000-0000-000000000002",controller:true}]' |
 	kubectl create -f - >/dev/null
+kubectl create -f - >/dev/null <<-YAML
+	apiVersion: apps/v1
+	kind: ControllerRevision
+	metadata:
+	  name: owned-by-statefulset
+	  namespace: dumpall-e2e
+	  ownerReferences: [{apiVersion: apps/v1, kind: StatefulSet, name: db, uid: 00000000-0000-0000-0000-000000000003, controller: true}]
+	revision: 1
+	data: {}
+YAML
 dumpall --backup --sops-age-recipient "$recipient" -o "$work/restore"
 ! "$work/dumpall" render "$work/restore" >/dev/null 2>"$work/render-nokey.log" || fail "render decrypted without age key"
 grep -q 'sops decrypt' "$work/render-nokey.log" || { cat "$work/render-nokey.log"; fail "render without key: unexpected error"; }
@@ -401,8 +414,10 @@ render --crds-only "$work/restore" >"$work/crds.yaml" 2>/dev/null
 [ "$(grep '^kind: ' "$work/crds.yaml" | sort -u)" = "kind: CustomResourceDefinition" ] || fail "--crds-only: not only CRDs"
 render --skip-crds "$work/restore" >"$work/rest.yaml" 2>"$work/render.log" || { cat "$work/render.log"; fail "render failed"; }
 grep -q '^Rendered [0-9]* resources' "$work/render.log" || { cat "$work/render.log"; fail "render: no summary"; }
-grep -q 'created by a controller' "$work/render.log" || { cat "$work/render.log"; fail "render: owned ConfigMap not left out"; }
-! grep -q 'name: owned-by-controller' "$work/rest.yaml" || fail "render: owned ConfigMap rendered"
+grep -q 'created by its controller' "$work/render.log" || { cat "$work/render.log"; fail "render: owned ControllerRevision not counted"; }
+! grep -q 'name: owned-by-statefulset' "$work/rest.yaml" || fail "render: owned ControllerRevision rendered"
+grep -q 'name: owned-by-controller' "$work/rest.yaml" || fail "render: owned ConfigMap (state) left out"
+! grep -q 'ownerReferences' "$work/rest.yaml" || fail "render: ownerReferences left"
 ! grep -q '^kind: CustomResourceDefinition' "$work/rest.yaml" || fail "--skip-crds wrote CRDs"
 [ "$(grep -m1 '^kind: ' "$work/rest.yaml")" = "kind: Namespace" ] || fail "render: Namespaces are not first"
 grep -q 's3cret' "$work/rest.yaml" || fail "render: Secret not decrypted"
@@ -418,5 +433,30 @@ kubectl wait --for condition=established crd --all >/dev/null
 kubectl apply --server-side --force-conflicts -f "$work/rest.yaml" >"$work/apply.log" 2>&1 || { cat "$work/apply.log"; fail "kubectl apply of the rendered dump failed"; }
 SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" diff -s -n dumpall-e2e "$work/restore" >"$work/restore-diff.log" 2>&1 ||
 	{ cat "$work/restore-diff.log"; fail "restored namespace differs from the backup"; }
+
+echo "--- render: restore into a fresh cluster, like the README says (no --force-conflicts)"
+"$bin/etcd" --data-dir "$work/fresh-etcd" \
+	--listen-client-urls http://127.0.0.1:23791 --advertise-client-urls http://127.0.0.1:23791 \
+	--listen-peer-urls http://127.0.0.1:23801 >"$work/fresh-etcd.log" 2>&1 &
+fresh_etcd_pid=$!
+"$bin/kube-apiserver" --etcd-servers http://127.0.0.1:23791 \
+	--bind-address 127.0.0.1 --secure-port 26444 --cert-dir "$work/fresh-certs" \
+	--token-auth-file "$work/tokens.csv" --authorization-mode RBAC \
+	--service-account-issuer https://kubernetes.default.svc \
+	--service-account-key-file "$work/sa.key" --service-account-signing-key-file "$work/sa.key" \
+	--service-cluster-ip-range 10.0.1.0/24 >"$work/fresh-apiserver.log" 2>&1 &
+fresh_apiserver_pid=$!
+for _ in $(seq 60); do
+	kubectl --context fresh get --raw /readyz >/dev/null 2>&1 && break
+	sleep 1
+done
+kubectl --context fresh apply --server-side -f "$work/crds.yaml" >/dev/null
+kubectl --context fresh wait --for condition=established crd --all >/dev/null
+kubectl --context fresh apply --server-side -f "$work/rest.yaml" >"$work/fresh-apply.log" 2>&1 ||
+	{ grep -v '^[a-z].* serverside-applied$' "$work/fresh-apply.log"; fail "restore into a fresh cluster failed"; }
+kubectl --context fresh get clusterrole e2e-core-reader >/dev/null || fail "fresh: cluster-scoped resource missing"
+# Left out (owned ControllerRevision) and kept without owner (owned ConfigMap) differ on purpose.
+SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" --context fresh diff -s -n dumpall-e2e --skip-name-glob 'owned-by-*' "$work/restore" \
+	>"$work/fresh-diff.log" 2>&1 || { cat "$work/fresh-diff.log"; fail "fresh cluster differs from the backup"; }
 
 echo "ok (kubenorm $kubenorm_version)"

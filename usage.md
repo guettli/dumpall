@@ -309,6 +309,7 @@ dumpall render <dump-dir> [flags]
   -h, --help                         help for render
       --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): write SealedSecrets of the dump as Secrets
       --skip-crds                    Write everything but the CustomResourceDefinitions
+  -v, --verbose                      List the resources that were left out, not only their count
 ```
 
 ## `dumpall show-common-ignore-config`
