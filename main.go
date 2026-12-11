@@ -89,9 +89,12 @@ type options struct {
 	quiet     bool
 	// strict: fail if a resource type could not be listed, except those
 	// matching allowUnlisted; unlisted collects them (see reportUnlisted).
-	strict              bool
-	allowUnlisted       []string
-	unlisted            []unlistedType
+	strict        bool
+	allowUnlisted []string
+	unlisted      []unlistedType
+	// unlistedInOtherSide: diff, the types the local dump could not list
+	// (from its _dumpall_meta.yaml); the cluster side skips them.
+	unlistedInOtherSide []string
 	dumpSecrets         bool
 	secretsAsStringData bool
 	sopsRecipients      []string
@@ -311,7 +314,7 @@ use kubenorm directly.`,
 	rootCmd.Flags().VarP((*dirValue)(&opts.outputDir), "out-dir", "o", "Output directory (must not exist)")
 	rootCmd.Flags().BoolVarP(&opts.quiet, "quiet", "q", false, "Quiet, suppress output")
 	rootCmd.Flags().BoolVar(&opts.strict, "strict", false, "Exit with an error if a resource type could not be listed (missing RBAC, broken aggregated API, ...), after writing the dump. Without --strict a warning is printed")
-	rootCmd.Flags().StringSliceVar(&opts.allowUnlisted, "allow-unlisted", nil, "With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP")
+	rootCmd.Flags().StringSliceVar(&opts.allowUnlisted, "allow-unlisted", nil, allowUnlistedHelp)
 	rootCmd.Flags().BoolVarP(&opts.dumpSecrets, "dump-secrets", "s", false, "Dump secrets (disabled by default)")
 	rootCmd.Flags().BoolVar(&opts.secretsAsStringData, "secrets-as-stringdata", true, "With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data")
 	rootCmd.Flags().StringSliceVar(&opts.sopsRecipients, "sops-age-recipient", nil, "With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). `sops decrypt` reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes")
@@ -661,9 +664,17 @@ type diffOpts struct {
 	// summaryOut receives the summary of skipped resources; nil: stderr.
 	summaryOut    io.Writer
 	noSkipSummary bool
+	// strict / allowUnlisted: like --strict and --allow-unlisted of the
+	// dump, for the cluster side.
+	strict        bool
+	allowUnlisted []string
 }
 
-const noSkipSummaryHelp = "Do not write the summary of skipped resources to stderr"
+const (
+	noSkipSummaryHelp = "Do not write the summary of skipped resources to stderr"
+	diffStrictHelp    = "Exit with an error if a resource type could not be listed from the cluster (missing RBAC, broken aggregated API, ...), after printing the diff"
+	allowUnlistedHelp = "With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP"
+)
 
 func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	d := diffOpts{kubeconfig: kubeconfig}
@@ -696,6 +707,8 @@ func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	cmd.Flags().StringSliceVar(&d.sealedKeys, "sealed-secrets-key", nil, sealedKeyFlagHelp)
 	cmd.Flags().BoolVarP(&d.quiet, "quiet", "q", true, "Suppress progress output")
 	cmd.Flags().BoolVar(&d.noSkipSummary, "no-skip-summary", false, noSkipSummaryHelp)
+	cmd.Flags().BoolVar(&d.strict, "strict", false, diffStrictHelp)
+	cmd.Flags().StringSliceVar(&d.allowUnlisted, "allow-unlisted", nil, allowUnlistedHelp)
 
 	return cmd
 }
@@ -724,6 +737,8 @@ func runDiff(args []string) error {
 	fs.StringSliceVar(&d.sealedKeys, "sealed-secrets-key", nil, sealedKeyFlagHelp)
 	fs.BoolVarP(&d.quiet, "quiet", "q", true, "Suppress progress output")
 	fs.BoolVar(&d.noSkipSummary, "no-skip-summary", false, noSkipSummaryHelp)
+	fs.BoolVar(&d.strict, "strict", false, diffStrictHelp)
+	fs.StringSliceVar(&d.allowUnlisted, "allow-unlisted", nil, allowUnlistedHelp)
 
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s diff [flags] <local-dump-dir>\n\nDiff the current cluster state against a local dump directory.\nBoth sides are normalized before comparing (common ignore config applied by default).\n\nFlags:\n", toolNameForUsageOutput)
@@ -792,6 +807,7 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 			sealedKeys:            d.sealedKeys,
 			ignoreConfigUseCommon: !d.noCommonIgnoreConfig,
 			quiet:                 d.quiet,
+			allowUnlisted:         d.allowUnlisted,
 			overwriteOutdir:       true,
 			announceContext:       true,
 			kubeconfig:            d.kubeconfig,
@@ -805,6 +821,11 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	optsA := buildOpts(tempA, d.readYamlFrom)
 	optsA.deferNamespaceWarning = true
 	optsA.skips, optsA.skipColumn = skips, 1
+
+	// Types the local dump could not list are no additions on the cluster.
+	if metaErr == nil && d.readYamlFrom == "" {
+		optsA.unlistedInOtherSide = meta.Unlisted
+	}
 
 	err = finalizeOpts(optsA)
 	if err != nil {
@@ -860,16 +881,19 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 		summaryOut = os.Stderr
 	}
 
+	// The cluster side printed the unlisted types already (runDump).
+	strictErr := strictError(optsA.unlisted, d.allowUnlisted, d.strict)
+
 	if d.noSkipSummary {
-		return compareErr
+		return errors.Join(compareErr, strictErr)
 	}
 
 	err = skips.WriteSummary(summaryOut)
 	if err != nil {
-		return errors.Join(compareErr, fmt.Errorf("diff: %w", err))
+		return errors.Join(compareErr, strictErr, fmt.Errorf("diff: %w", err))
 	}
 
-	return compareErr
+	return errors.Join(compareErr, strictErr)
 }
 
 type checkNormalizedOpts struct {
@@ -1788,9 +1812,19 @@ func enqueueGVRItems(client dynamic.Interface, job gvrListJob, opts *options, wr
 		generated = isKubernetesService
 	}
 
+	unlistedInOtherSide := slices.ContainsFunc(opts.unlistedInOtherSide, func(name string) bool {
+		return name == resourceTypeName(job.gvr.GroupResource()) || name == "*."+job.gvr.Group
+	})
+
 	for i := range list.Items {
 		item := list.Items[i]
 		if generated(&item) || !shouldProcessItem(&item, job.isNamespaced, opts) {
+			continue
+		}
+
+		if unlistedInOtherSide {
+			opts.countSkip(normalize.Skip{Reason: skipReasonUnlistedLocal}, &item)
+
 			continue
 		}
 
@@ -2054,10 +2088,11 @@ func getVersion(groupVersion string) string {
 
 // Skip reasons of dumpall, in addition to those of kubenorm.
 const (
-	skipReasonSealedSecret = "Secret created from a SealedSecret"
-	skipReasonNotListed    = "--read-resource-names-from: not listed"
-	skipReasonNoSecrets    = "Secret, the cluster side has none without --dump-secrets" //nolint:gosec // a message, no credential
-	skipReasonUnlisted     = "type could not be listed from the cluster"
+	skipReasonSealedSecret  = "Secret created from a SealedSecret"
+	skipReasonNotListed     = "--read-resource-names-from: not listed"
+	skipReasonNoSecrets     = "Secret, the cluster side has none without --dump-secrets" //nolint:gosec // a message, no credential
+	skipReasonUnlisted      = "type could not be listed from the cluster"
+	skipReasonUnlistedLocal = "type could not be listed when the local dump was taken"
 )
 
 func shouldProcessItem(item *unstructured.Unstructured, isNamespaced bool, opts *options) bool {
@@ -2259,6 +2294,15 @@ func runTopChurnWithDumps(kubeconfig *kubeconfigOptions, wait time.Duration, nam
 	return runTopChurn(dirA, dirB)
 }
 
+// noteUnlisted tells that a dump lacks types; in top-churn they only change
+// the "Only in" counts.
+func noteUnlisted(name string, m dumpMeta) {
+	if len(m.Unlisted) > 0 {
+		fmt.Fprintf(os.Stderr, "Note: dump %s lacks resource types that could not be listed (counted as \"Only in\" the other dump): %s\n",
+			name, strings.Join(m.Unlisted, ", "))
+	}
+}
+
 func runTopChurn(dumpA, dumpB string) error {
 	metaA, err := readDumpMeta(dumpA)
 	if err != nil {
@@ -2273,6 +2317,9 @@ func runTopChurn(dumpA, dumpB string) error {
 	if metaA.ClusterHost != metaB.ClusterHost {
 		return fmt.Errorf("dumps are from different clusters: %q vs %q", metaA.ClusterHost, metaB.ClusterHost)
 	}
+
+	noteUnlisted("A", metaA)
+	noteUnlisted("B", metaB)
 
 	timeDelta := metaB.DumpedAt.Sub(metaA.DumpedAt)
 	if timeDelta <= 0 {

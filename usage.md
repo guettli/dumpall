@@ -230,6 +230,7 @@ dumpall diff <local-dump-dir> [flags]
 ### Command Flags
 
 ```text
+      --allow-unlisted strings       With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP
   -s, --dump-secrets                 Include secret values in comparison
       --exclude-namespaces string    Comma-separated list of namespace globs to exclude
   -h, --help                         help for diff
@@ -244,6 +245,7 @@ dumpall diff <local-dump-dir> [flags]
       --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML: 'kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml'), to compare the values of SealedSecrets written by --sealed-secrets-cert. Needed with --dump-secrets (-s)
       --skip-name-glob string        Skip resources where metadata.name matches this glob
   -O, --skip-owned                   Skip resources with an owner reference (controlling or not)
+      --strict                       Exit with an error if a resource type could not be listed from the cluster (missing RBAC, broken aggregated API, ...), after printing the diff
 ```
 
 ## `dumpall gendocs`

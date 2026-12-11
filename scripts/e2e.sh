@@ -341,6 +341,16 @@ dumpall -o "$work/full" -n dumpall-e2e
 dumpall --context limited diff -n dumpall-e2e "$work/full" >"$work/limited-diff.out" 2>"$work/limited-diff.log" ||
 	{ cat "$work/limited-diff.out" "$work/limited-diff.log"; fail "diff with unlisted types found differences"; }
 grep -q 'type could not be listed from the cluster' "$work/limited-diff.log" || { cat "$work/limited-diff.log"; fail "diff: unlisted types not in the skip summary"; }
+if dumpall --context limited diff --strict -n dumpall-e2e "$work/full" >/dev/null 2>"$work/limited-diff-strict.log"; then
+	fail "diff --strict succeeded although types could not be listed"
+fi
+grep -q 'Error: --strict: ' "$work/limited-diff-strict.log" || { cat "$work/limited-diff-strict.log"; fail "diff --strict: unexpected error"; }
+dumpall --context limited diff --strict --allow-unlisted '*.*' -n dumpall-e2e "$work/full" >/dev/null 2>&1 ||
+	fail "diff --strict --allow-unlisted '*.*' failed"
+echo "--- diff: a type the local dump lacks is not 'added' on the cluster"
+dumpall diff -n dumpall-e2e "$work/limited" >"$work/reverse-diff.out" 2>"$work/reverse-diff.log" || true
+! grep -q 'apps_Deployment' "$work/reverse-diff.out" || { cat "$work/reverse-diff.out"; fail "diff: Deployment the local dump lacks shown as added"; }
+grep -q 'type could not be listed when the local dump was taken' "$work/reverse-diff.log" || { cat "$work/reverse-diff.log"; fail "diff: local unlisted types not in the skip summary"; }
 if dumpall --strict --allow-unlisted '[' -o "$work/badglob" 2>/dev/null; then
 	fail "invalid --allow-unlisted glob accepted"
 fi
