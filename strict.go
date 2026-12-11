@@ -114,12 +114,9 @@ func reportUnlisted(out io.Writer, unlisted []unlistedType, allowed []string, st
 	sort.Slice(unlisted, func(i, j int) bool { return unlisted[i].name < unlisted[j].name })
 
 	lines := make([]string, 0, len(unlisted))
-	notAllowed := 0
 
 	for _, u := range unlisted {
 		if !matchesAnyGlob(allowed, u.name) {
-			notAllowed++
-
 			lines = append(lines, fmt.Sprintf("  %s: %v", u.name, u.err))
 
 			continue
@@ -135,7 +132,24 @@ func reportUnlisted(out io.Writer, unlisted []unlistedType, allowed []string, st
 			countTypes(len(lines)), strings.Join(lines, "\n"))
 	}
 
-	if !strict || notAllowed == 0 {
+	return strictError(unlisted, allowed, strict)
+}
+
+// strictError is the error of --strict: some unlisted types are not allowed.
+func strictError(unlisted []unlistedType, allowed []string, strict bool) error {
+	if !strict {
+		return nil
+	}
+
+	notAllowed := 0
+
+	for _, u := range unlisted {
+		if !matchesAnyGlob(allowed, u.name) {
+			notAllowed++
+		}
+	}
+
+	if notAllowed == 0 {
 		return nil
 	}
 

@@ -115,7 +115,12 @@ With `--quiet`, allowed types are not printed.
   the dump to git.
 - `dumpall diff` does not show the resources of a type the cluster side
   cannot list as "deleted from cluster"; the skip summary lists them with the
-  reason `type could not be listed from the cluster`.
+  reason `type could not be listed from the cluster`. Likewise, types the
+  local dump lacks (`unlisted:` in its `_dumpall_meta.yaml`) are not shown as
+  added. `dumpall diff --strict` (with `--allow-unlisted`) exits with an error
+  after the diff if the cluster side lacks types.
+- `dumpall top-churn` notes the types a dump lacks; a type missing in one dump only changes the
+  "Only in" counts.
 - If the discovery of an API group fails, dumpall does not know its kinds, so
   the group counts even if `--kind`, `--namespaces` or the ignore config would
   skip all of it (for example `*.metrics.k8s.io` with the common config, which
