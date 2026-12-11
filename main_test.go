@@ -1651,6 +1651,16 @@ func TestConsumeProcessingEvents_AllCredentialErrors(t *testing.T) {
 		strings.Index(msg, "out/a.yaml") > strings.Index(msg, "out/b.yaml") {
 		t.Fatalf("expected both files, sorted, and the way out:\n%s", msg)
 	}
+
+	events = make(chan processingEvent, 1)
+	events <- processingEvent{err: fmt.Errorf("out/a.yaml: %w: env[0].value", errPlaintextCredentials)}
+
+	close(events)
+
+	_, err = consumeProcessingEvents(events, &options{quiet: true, backup: true})
+	if err == nil || strings.Contains(err.Error(), "--ignore-config") {
+		t.Fatalf("--backup refuses --ignore-config, got %v", err)
+	}
 }
 
 func TestWriteYAML_PlaintextCredentialsWithSOPS(t *testing.T) {

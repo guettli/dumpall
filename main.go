@@ -2026,9 +2026,14 @@ func consumeProcessingEvents(events <-chan processingEvent, opts *options) (int6
 	if firstErr == nil && len(credentialErrs) > 0 {
 		slices.SortFunc(credentialErrs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
 
+		wayOut := "Move the values into a Secret, or drop the field (removeFields) or the resource (skipResources) with --ignore-config"
+		if opts.backup {
+			// --backup refuses --ignore-config: a restore needs everything.
+			wayOut = "Move the values into a Secret"
+		}
+
 		firstErr = fmt.Errorf("%d resources hold credentials outside of a Secret: with --dump-secrets and SOPS or sealing only Secrets are encrypted, "+
-			"so dumpall does not write them in plaintext. Move the values into a Secret, or drop the field (removeFields) or the resource (skipResources) "+
-			"with --ignore-config:\n%w", len(credentialErrs), errors.Join(credentialErrs...))
+			"so dumpall does not write them in plaintext. %s:\n%w", len(credentialErrs), wayOut, errors.Join(credentialErrs...))
 	}
 
 	return fileCount, firstErr

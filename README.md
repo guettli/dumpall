@@ -94,7 +94,7 @@ another resource holds a credential that the redaction above finds, dumpall
 fails with an error that lists every such file and field (not the value)
 instead of writing them in plaintext. Move the value into a Secret, or drop
 the field (`removeFields`) or the resource (`skipResources`) with
-`--ignore-config`. The detection looks for names and formats (see kubenorm):
+`--ignore-config` (not with `--backup`, which needs every value). The detection looks for names and formats (see kubenorm):
 a value that is only the name of a Secret (`DB_SECRET=db-credentials`) can
 match too, and a password in a config file under a name of its own is not
 found.
