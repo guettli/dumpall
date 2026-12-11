@@ -91,9 +91,13 @@ To reduce accidental leaks, with `--dump-secrets` dumpall:
 
 With `--sops-age-recipient` or sealing, only Secrets are encrypted. If
 another resource holds a credential that the redaction above finds, dumpall
-fails with an error that names the file and the field (not the value)
-instead of writing it in plaintext. Move the value into a Secret, or skip the
-resource (`--skip-name-glob`, an ignore config).
+fails with an error that lists every such file and field (not the value)
+instead of writing them in plaintext. Move the value into a Secret, or drop
+the field (`removeFields`) or the resource (`skipResources`) with
+`--ignore-config`. The detection looks for names and formats (see kubenorm):
+a value that is only the name of a Secret (`DB_SECRET=db-credentials`) can
+match too, and a password in a config file under a name of its own is not
+found.
 
 `dumpall diff --dump-secrets` prints changed secret values in the diff (it
 warns about that), so don't use it where the output gets logged. Its
@@ -252,8 +256,8 @@ With `--quiet`, allowed types are not printed.
 
 With `--sops-age-recipient`, dumpall encrypts the values of Secrets with
 [SOPS](https://github.com/getsops/sops) for [age](https://age-encryption.org)
-keys before writing them. Plaintext never touches the disk (credentials
-outside of Secrets are an error, see above):
+keys before writing them. Their plaintext never touches the disk; credentials
+that the redaction finds outside of Secrets are an error (see above):
 
 ```terminal
 age-keygen -o ~/.config/sops/age/keys.txt     # once; prints the public key (age1...)
@@ -292,8 +296,9 @@ code for age without the cloud SDKs of the SOPS module.
 With `--sealed-secrets-cert` (or `--sealed-secrets-controller`), dumpall writes
 each Secret as a [SealedSecret](https://github.com/bitnami-labs/sealed-secrets).
 The dump can be applied as it is: `kubectl apply -f out/` (or any GitOps tool),
-and the controller creates the Secrets. Plaintext never touches the disk
-(credentials outside of Secrets are an error, see above).
+and the controller creates the Secrets. Their plaintext never touches the
+disk; credentials that the redaction finds outside of Secrets are an error
+(see above).
 
 ```terminal
 kubeseal --fetch-cert > cert.pem               # or a URL, like kubeseal --cert
@@ -497,6 +502,7 @@ are not detected.
 Dumps are read like kubectl reads YAML 1.1: an unquoted `namespace: n` or a
 label value `enabled: true` in a hand-edited dump is an error (quote it).
 dumpall itself always writes such values quoted.
+
 `--no-skip-summary` hides the summary.
 
 ## See Changes

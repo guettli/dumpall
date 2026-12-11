@@ -1996,12 +1996,16 @@ func finalizeProcessing(events <-chan processingEvent, opts *options) error {
 
 func consumeProcessingEvents(events <-chan processingEvent, opts *options) (int64, error) {
 	var (
-		fileCount int64
-		firstErr  error
+		fileCount      int64
+		firstErr       error
+		credentialErrs []error
 	)
 
 	for event := range events {
 		switch {
+		case errors.Is(event.err, errPlaintextCredentials):
+			// All of them, so one run lists every resource to fix.
+			credentialErrs = append(credentialErrs, event.err)
 		case event.err != nil:
 			if firstErr == nil {
 				firstErr = event.err
@@ -2017,6 +2021,14 @@ func consumeProcessingEvents(events <-chan processingEvent, opts *options) (int6
 				fmt.Printf("Written: %s\n", event.writtenFile)
 			}
 		}
+	}
+
+	if firstErr == nil && len(credentialErrs) > 0 {
+		slices.SortFunc(credentialErrs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
+
+		firstErr = fmt.Errorf("%d resources hold credentials outside of a Secret: with --dump-secrets and SOPS or sealing only Secrets are encrypted, "+
+			"so dumpall does not write them in plaintext. Move the values into a Secret, or drop the field (removeFields) or the resource (skipResources) "+
+			"with --ignore-config:\n%w", len(credentialErrs), errors.Join(credentialErrs...))
 	}
 
 	return fileCount, firstErr
@@ -2064,7 +2076,15 @@ func processUnstructured(item *unstructured.Unstructured, isNamespaced bool, opt
 // a credential name, passwords in URLs, private keys, tokens, Helm release
 // ConfigMaps). With SOPS or sealing only Secrets are encrypted: writing them
 // would put plaintext on disk.
+// errPlaintextCredentials: see checkNoPlaintextCredentials.
+var errPlaintextCredentials = errors.New("credentials outside of a Secret")
+
 func checkNoPlaintextCredentials(obj map[string]any) error {
+	// Redact is cheap; Explain only to name the fields.
+	if !normalize.Redact((&unstructured.Unstructured{Object: obj}).DeepCopy().Object) {
+		return nil
+	}
+
 	copied := (&unstructured.Unstructured{Object: obj}).DeepCopy().Object
 
 	explanations, err := (&normalize.Options{RedactSecrets: true}).Explain([]normalize.Resource{{Object: copied}})
@@ -2086,8 +2106,7 @@ func checkNoPlaintextCredentials(obj map[string]any) error {
 		return nil
 	}
 
-	return fmt.Errorf("credentials outside of a Secret (%s): with --dump-secrets and SOPS or sealing only Secrets are encrypted, so this would write them in plaintext. "+
-		"Move the values into a Secret, or skip the resource (--skip-name-glob, an ignore config)", strings.Join(paths, ", "))
+	return fmt.Errorf("%w: %s", errPlaintextCredentials, strings.Join(paths, ", "))
 }
 
 func writeYAML(filePath string, obj map[string]any, opts *options) error {

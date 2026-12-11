@@ -1581,7 +1581,7 @@ func TestCheckNoPlaintextCredentials(t *testing.T) {
 
 	err := checkNoPlaintextCredentials(deployment("DB_PASSWORD", "fixture-not-a-real-password"))
 	if err == nil || !strings.Contains(err.Error(), "spec.template.spec.containers[0].env[0].value") ||
-		!strings.Contains(err.Error(), "Move the values into a Secret") || strings.Contains(err.Error(), "fixture-not-a-real-password") {
+		!errors.Is(err, errPlaintextCredentials) || strings.Contains(err.Error(), "fixture-not-a-real-password") {
 		t.Fatalf("expected an error naming the field, not the value, got %v", err)
 	}
 
@@ -1624,5 +1624,64 @@ func TestLabelSelectorsParse(t *testing.T) {
 		if err != nil {
 			t.Errorf("%s: %v", resource, err)
 		}
+	}
+}
+
+func TestConsumeProcessingEvents_AllCredentialErrors(t *testing.T) {
+	t.Parallel()
+
+	events := make(chan processingEvent, 3)
+	for _, event := range []processingEvent{
+		{err: fmt.Errorf("out/b.yaml: %w: data.release", errPlaintextCredentials)},
+		{err: fmt.Errorf("out/a.yaml: %w: env[0].value", errPlaintextCredentials)},
+		{writtenFile: "out/c.yaml"},
+	} {
+		events <- event
+	}
+
+	close(events)
+
+	count, err := consumeProcessingEvents(events, &options{quiet: true})
+	if count != 1 || err == nil {
+		t.Fatalf("got %d, %v", count, err)
+	}
+
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "2 resources hold credentials") || !strings.Contains(msg, "removeFields") ||
+		strings.Index(msg, "out/a.yaml") > strings.Index(msg, "out/b.yaml") {
+		t.Fatalf("expected both files, sorted, and the way out:\n%s", msg)
+	}
+}
+
+func TestWriteYAML_PlaintextCredentialsWithSOPS(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cm := func() map[string]any {
+		return map[string]any{
+			"apiVersion": "v1", "kind": "ConfigMap",
+			"metadata": map[string]any{"name": "c", "namespace": "demo"},
+			"data":     map[string]any{"url": "postgres://app:fixture-pw@db/app"}, //nolint:gosec // test fixture, not a credential
+		}
+	}
+
+	// With SOPS: an error, no file.
+	withSOPS := &options{outputDir: dir, quiet: true, dumpSecrets: true, sopsRecipients: []string{"age1fixture"}}
+	path := filepath.Join(dir, "c.yaml")
+
+	err := writeYAML(path, cm(), withSOPS)
+	if !errors.Is(err, errPlaintextCredentials) || !strings.Contains(err.Error(), path) {
+		t.Fatalf("expected the credential error, got %v", err)
+	}
+
+	_, statErr := os.Stat(path)
+	if !os.IsNotExist(statErr) {
+		t.Fatalf("file written: %v", statErr)
+	}
+
+	// Without encryption (-s alone) dumpall writes it, as before.
+	err = writeYAML(path, cm(), &options{outputDir: dir, quiet: true, dumpSecrets: true})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
