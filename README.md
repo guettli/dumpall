@@ -119,7 +119,7 @@ With `--quiet`, allowed types are not printed.
   local dump lacks (`unlisted:` in its `_dumpall_meta.yaml`) are not shown as
   added. `dumpall diff --strict` (with `--allow-unlisted`) exits with an error
   after the diff if the cluster side lacks types.
-- `dumpall top-churn` notes the types a dump lacks; they only change the
+- `dumpall top-churn` notes the types a dump lacks; a type missing in one dump only changes the
   "Only in" counts.
 - If the discovery of an API group fails, dumpall does not know its kinds, so
   the group counts even if `--kind`, `--namespaces` or the ignore config would

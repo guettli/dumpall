@@ -688,6 +688,10 @@ func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 		RunE: func(_ *cobra.Command, args []string) error {
 			if d.readYamlFrom != "" {
 				warnDeprecated("diff --read-yaml-from", "kubenorm diff")
+
+				if d.strict {
+					return errors.New("diff --strict checks the cluster side, it does not work with --read-yaml-from")
+				}
 			}
 
 			return runDiffCore(d, args[0])
@@ -846,7 +850,7 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 	if d.readYamlFrom == "" {
 		optsB.clusterSide = optsA
 
-		skips.SetUncountedNote("not listed from the cluster, so not counted")
+		skips.SetUncountedNote("not listed on that side (from the cluster, or when the local dump was taken), so not counted")
 	}
 
 	err = finalizeOpts(optsB)
@@ -1818,13 +1822,24 @@ func enqueueGVRItems(client dynamic.Interface, job gvrListJob, opts *options, wr
 
 	for i := range list.Items {
 		item := list.Items[i]
-		if generated(&item) || !shouldProcessItem(&item, job.isNamespaced, opts) {
+		if generated(&item) {
 			continue
 		}
 
+		// Before the other filters: the local dump has none of this type,
+		// whatever the filters would say.
 		if unlistedInOtherSide {
-			opts.countSkip(normalize.Skip{Reason: skipReasonUnlistedLocal}, &item)
+			skip := normalize.Skip{Reason: skipReasonUnlistedLocal}
+			opts.countSkip(skip, &item)
 
+			if opts.skips != nil {
+				opts.skips.MarkUncounted(0, skip, &item)
+			}
+
+			continue
+		}
+
+		if !shouldProcessItem(&item, job.isNamespaced, opts) {
 			continue
 		}
 
@@ -2298,7 +2313,7 @@ func runTopChurnWithDumps(kubeconfig *kubeconfigOptions, wait time.Duration, nam
 // the "Only in" counts.
 func noteUnlisted(name string, m dumpMeta) {
 	if len(m.Unlisted) > 0 {
-		fmt.Fprintf(os.Stderr, "Note: dump %s lacks resource types that could not be listed (counted as \"Only in\" the other dump): %s\n",
+		fmt.Fprintf(os.Stderr, "Note: dump %s lacks resource types that could not be listed: %s\n",
 			name, strings.Join(m.Unlisted, ", "))
 	}
 }
