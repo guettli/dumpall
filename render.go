@@ -1,0 +1,453 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/guettli/minisops"
+	"github.com/spf13/cobra"
+	"golang.org/x/term"
+)
+
+type renderOpts struct {
+	sealedKeys []string
+	crdsOnly   bool
+	skipCRDs   bool
+	// out receives the YAML stream; nil: stdout (refused if a terminal).
+	out io.Writer
+	// summaryOut receives what was left out; nil: stderr.
+	summaryOut io.Writer
+}
+
+func buildRenderCmd() *cobra.Command {
+	var r renderOpts
+
+	cmd := &cobra.Command{
+		Use:   "render <dump-dir>",
+		Short: "Write a dump as one YAML stream to restore it with kubectl apply --server-side",
+		Long: "Write the resources of a dump (best made with --backup) as one YAML stream to stdout,\n" +
+			"ready for 'kubectl apply --server-side -f -':\n\n" +
+			"- Secrets are decrypted (SOPS: age identities like the sops CLI reads them, e.g. SOPS_AGE_KEY_FILE).\n" +
+			"  SealedSecrets stay SealedSecrets (the controller unseals them), unless --sealed-secrets-key is given.\n" +
+			"- Resources are ordered: CRDs, Namespaces, cluster-scoped resources, ServiceAccounts, Secrets,\n" +
+			"  ConfigMaps, RBAC, Services, ..., the rest, and last webhooks and APIServices.\n" +
+			"- Fields the api-server sets are removed (uid, resourceVersion, status, ownerReferences, the\n" +
+			"  clusterIP of Services, ...).\n" +
+			"- Resources a controller creates (controlling owner reference) and resources Kubernetes creates\n" +
+			"  itself (Nodes, bootstrap RBAC, kube-root-ca.crt, ...) are left out; stderr counts them.\n\n" +
+			"Custom resources need their CRDs established, so restore in two steps:\n\n" +
+			"  dumpall render --crds-only DIR | kubectl apply --server-side -f -\n" +
+			"  kubectl wait --for condition=established crd --all\n" +
+			"  dumpall render --skip-crds DIR | kubectl apply --server-side -f -",
+		SilenceUsage: true,
+		Args:         cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			return runRender(r, args[0])
+		},
+	}
+
+	cmd.Flags().StringSliceVar(&r.sealedKeys, "sealed-secrets-key", nil, "Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): write SealedSecrets of the dump as Secrets")
+	cmd.Flags().BoolVar(&r.crdsOnly, "crds-only", false, "Write only the CustomResourceDefinitions")
+	cmd.Flags().BoolVar(&r.skipCRDs, "skip-crds", false, "Write everything but the CustomResourceDefinitions")
+
+	return cmd
+}
+
+// renderObject is a resource of the dump with its restore order.
+type renderObject struct {
+	obj  map[string]any
+	tier int
+	key  string
+}
+
+func runRender(r renderOpts, dir string) error {
+	if r.crdsOnly && r.skipCRDs {
+		return errors.New("--crds-only and --skip-crds are mutually exclusive")
+	}
+
+	out := r.out
+	if out == nil {
+		if isTerminal(os.Stdout) {
+			return errors.New("render writes decrypted Secrets: pipe it to 'kubectl apply --server-side -f -' or redirect it to a file")
+		}
+
+		out = os.Stdout
+	}
+
+	summaryOut := r.summaryOut
+	if summaryOut == nil {
+		summaryOut = os.Stderr
+	}
+
+	meta, err := readDumpMeta(dir)
+	if err != nil {
+		return fmt.Errorf("%s is no dump of dumpall: %w", dir, err)
+	}
+
+	if !meta.Backup {
+		fmt.Fprintf(summaryOut, "Warning: %s was not made with --backup: it may lack Secrets, resources or fields.\n", dir)
+	}
+
+	if len(meta.Unlisted) > 0 {
+		fmt.Fprintf(summaryOut, "Warning: the dump lacks resource types that could not be listed: %s\n", strings.Join(meta.Unlisted, ", "))
+	}
+
+	objects, leftOut, err := readRenderObjects(dir, r.sealedKeys)
+	if err != nil {
+		return err
+	}
+
+	var buf bytes.Buffer
+
+	written := 0
+
+	for _, o := range objects {
+		isCRD := o.tier == tierCRD
+		if (r.crdsOnly && !isCRD) || (r.skipCRDs && isCRD) {
+			continue
+		}
+
+		b, err := encodeYAML(o.obj)
+		if err != nil {
+			return fmt.Errorf("%s: %w", o.key, err)
+		}
+
+		buf.WriteString("---\n")
+		buf.Write(b)
+
+		written++
+	}
+
+	// Write all at once: an error above must not leave half a stream.
+	_, err = out.Write(buf.Bytes())
+	if err != nil {
+		return fmt.Errorf("writing: %w", err)
+	}
+
+	fmt.Fprintf(summaryOut, "Rendered %d resources.\n", written)
+	writeLeftOut(summaryOut, leftOut)
+
+	return nil
+}
+
+func isTerminal(f *os.File) bool {
+	return term.IsTerminal(int(f.Fd()))
+}
+
+func writeLeftOut(w io.Writer, leftOut map[string]int) {
+	if len(leftOut) == 0 {
+		return
+	}
+
+	reasons := make([]string, 0, len(leftOut))
+	for reason := range leftOut {
+		reasons = append(reasons, reason)
+	}
+
+	sort.Strings(reasons)
+
+	fmt.Fprintln(w, "Left out:")
+
+	for _, reason := range reasons {
+		fmt.Fprintf(w, "  %5d  %s\n", leftOut[reason], reason)
+	}
+}
+
+func readRenderObjects(dir string, sealedKeys []string) ([]renderObject, map[string]int, error) {
+	var objects []renderObject
+
+	leftOut := make(map[string]int)
+
+	err := walkDumpFiles(dir, func(p string) error {
+		if filepath.Base(p) == dumpMetaFileName || !strings.HasSuffix(p, ".yaml") {
+			return nil
+		}
+
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", p, err)
+		}
+
+		b, err = decryptForRender(p, b, sealedKeys)
+		if err != nil {
+			return err
+		}
+
+		obj, err := decodeK8sYAML(b)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+
+		if obj == nil {
+			return nil
+		}
+
+		reason := leaveOutReason(obj)
+		if reason != "" {
+			leftOut[reason]++
+
+			return nil
+		}
+
+		cleanForRestore(obj)
+
+		rel, _ := filepath.Rel(dir, p)
+		objects = append(objects, renderObject{obj: obj, tier: restoreTier(obj), key: rel})
+
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	sort.SliceStable(objects, func(i, j int) bool {
+		if objects[i].tier != objects[j].tier {
+			return objects[i].tier < objects[j].tier
+		}
+
+		return objects[i].key < objects[j].key
+	})
+
+	return objects, leftOut, nil
+}
+
+func decryptForRender(p string, b []byte, sealedKeys []string) ([]byte, error) {
+	switch {
+	case isDumpallSealed(p, b):
+		if len(sealedKeys) == 0 {
+			return b, nil
+		}
+
+		out, err := unsealToSecret(b, sealedKeys)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+
+		return out, nil
+	case isSopsEncrypted(b):
+		out, err := minisops.DecryptYAML(b)
+		if err != nil {
+			return nil, fmt.Errorf("sops decrypt %s (age identities are read like the sops CLI does, e.g. SOPS_AGE_KEY_FILE): %s", p, redactDecryptError(err)) //nolint:err113 // the cause is redacted on purpose
+		}
+
+		return out, nil
+	}
+
+	return b, nil
+}
+
+// Restore order. CRDs and Namespaces first; what pods mount or use
+// (ServiceAccounts, Secrets, ConfigMaps, RBAC, PVCs, Services) before the
+// workloads; webhooks and APIServices last, they would block or break the
+// applies before their backends run.
+const (
+	tierCRD = iota
+	tierNamespace
+	tierClusterScoped
+	tierNamespacedBase
+	tierNamespacedConfig
+	tierNamespacedRest
+	tierLast
+)
+
+var tierByGroupKind = map[string]int{
+	"apiextensions.k8s.io/CustomResourceDefinition": tierCRD,
+	"/Namespace":                            tierNamespace,
+	"/ServiceAccount":                       tierNamespacedBase,
+	"/Secret":                               tierNamespacedBase,
+	"/ConfigMap":                            tierNamespacedBase,
+	"/ResourceQuota":                        tierNamespacedBase,
+	"/LimitRange":                           tierNamespacedBase,
+	"rbac.authorization.k8s.io/Role":        tierNamespacedConfig,
+	"rbac.authorization.k8s.io/RoleBinding": tierNamespacedConfig,
+	"/PersistentVolumeClaim":                tierNamespacedConfig,
+	gkService:                               tierNamespacedConfig,
+	"/Endpoints":                            tierNamespacedConfig,
+	"discovery.k8s.io/EndpointSlice":        tierNamespacedConfig,
+	"admissionregistration.k8s.io/ValidatingWebhookConfiguration":   tierLast,
+	"admissionregistration.k8s.io/MutatingWebhookConfiguration":     tierLast,
+	"admissionregistration.k8s.io/ValidatingAdmissionPolicy":        tierLast,
+	"admissionregistration.k8s.io/ValidatingAdmissionPolicyBinding": tierLast,
+	"admissionregistration.k8s.io/MutatingAdmissionPolicy":          tierLast,
+	"admissionregistration.k8s.io/MutatingAdmissionPolicyBinding":   tierLast,
+	"apiregistration.k8s.io/APIService":                             tierLast,
+}
+
+const gkService = "/Service"
+
+func groupKind(obj map[string]any) string {
+	apiVersion, _ := obj["apiVersion"].(string)
+	kind, _ := obj["kind"].(string)
+
+	group, _, found := strings.Cut(apiVersion, "/")
+	if !found {
+		group = ""
+	}
+
+	return group + "/" + kind
+}
+
+func restoreTier(obj map[string]any) int {
+	if tier, ok := tierByGroupKind[groupKind(obj)]; ok {
+		return tier
+	}
+
+	if objNamespace(obj) == "" {
+		return tierClusterScoped
+	}
+
+	return tierNamespacedRest
+}
+
+func objMetadata(obj map[string]any) map[string]any {
+	m, _ := obj[fieldMetadata].(map[string]any)
+
+	return m
+}
+
+func objNamespace(obj map[string]any) string {
+	ns, _ := objMetadata(obj)["namespace"].(string)
+
+	return ns
+}
+
+func objName(obj map[string]any) string {
+	name, _ := objMetadata(obj)["name"].(string)
+
+	return name
+}
+
+// str returns m[key] if it is a string, else "" (a missing key is nil, not "").
+func str(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+
+	return v
+}
+
+func stringMap(m map[string]any, key string) map[string]any {
+	v, _ := m[key].(map[string]any)
+
+	return v
+}
+
+// leaveOutReason tells why a resource is not restored, "" if it is.
+func leaveOutReason(obj map[string]any) string {
+	gk := groupKind(obj)
+	metadata := objMetadata(obj)
+	labels := stringMap(metadata, "labels")
+	annotations := stringMap(metadata, "annotations")
+
+	switch {
+	case hasControllerOwner(metadata):
+		return "created by a controller (controlling owner reference), the controller creates it again"
+	case gk == "/Node" || gk == "storage.k8s.io/CSINode":
+		return "Node, CSINode: registered by the kubelet"
+	case strings.HasPrefix(gk, "metrics.k8s.io/"):
+		return "metrics.k8s.io: read-only"
+	case gk == "/Event" || gk == "events.k8s.io/Event" || gk == "/ComponentStatus":
+		return "Event, ComponentStatus: runtime state"
+	case str(labels, "kubernetes.io/bootstrapping") == "rbac-defaults":
+		return "RBAC bootstrapped by the api-server (kubernetes.io/bootstrapping=rbac-defaults)"
+	case str(annotations, "apf.kubernetes.io/autoupdate-spec") == "true":
+		return "API Priority and Fairness defaults of the api-server (apf.kubernetes.io/autoupdate-spec)"
+	case gk == "apiregistration.k8s.io/APIService" && str(labels, "kube-aggregator.kubernetes.io/automanaged") != "":
+		return "APIService of a built-in or CRD group (kube-aggregator.kubernetes.io/automanaged)"
+	case gk == "networking.k8s.io/IPAddress":
+		return "IPAddress: the allocation of a Service IP, the api-server allocates it again"
+	case gk == "networking.k8s.io/ServiceCIDR" && objName(obj) == kubernetesService.Name:
+		return "ServiceCIDR kubernetes: created by the api-server from its flags"
+	case gk == "k3s.cattle.io/ETCDSnapshotFile":
+		return "ETCDSnapshotFile: k3s records of etcd snapshots"
+	case gk == "/ConfigMap" && objName(obj) == "kube-root-ca.crt":
+		return "kube-root-ca.crt: published by the api-server in every namespace"
+	case gk == gkService && objNamespace(obj) == kubernetesService.Namespace && objName(obj) == kubernetesService.Name:
+		return "Service default/kubernetes: managed by the api-server"
+	}
+
+	return ""
+}
+
+func hasControllerOwner(metadata map[string]any) bool {
+	refs, _ := metadata["ownerReferences"].([]any)
+	for _, ref := range refs {
+		m, _ := ref.(map[string]any)
+		if controller, _ := m["controller"].(bool); controller {
+			return true
+		}
+	}
+
+	return false
+}
+
+// serverSetMetadata are the metadata fields the api-server sets; a restore
+// must not send them (a stale uid or resourceVersion fails the apply).
+var serverSetMetadata = []string{
+	"uid", "resourceVersion", "creationTimestamp", "generation", "managedFields",
+	"selfLink", "deletionTimestamp", "deletionGracePeriodSeconds",
+	// The owners are restored with new uids; a stale owner reference lets
+	// the garbage collector delete the object.
+	"ownerReferences",
+}
+
+// cleanForRestore removes what the api-server sets or what would not fit
+// a new cluster.
+func cleanForRestore(obj map[string]any) {
+	metadata := objMetadata(obj)
+	for _, field := range serverSetMetadata {
+		delete(metadata, field)
+	}
+
+	delete(obj, "status")
+
+	spec := stringMap(obj, "spec")
+
+	switch groupKind(obj) {
+	case gkService:
+		// The cluster IP comes from the service CIDR of the new cluster.
+		if ip, _ := spec["clusterIP"].(string); ip != "None" {
+			delete(spec, "clusterIP")
+			delete(spec, "clusterIPs")
+		}
+	case "/PersistentVolume":
+		claimRef := stringMap(spec, "claimRef")
+		delete(claimRef, "uid")
+		delete(claimRef, "resourceVersion")
+	case "/Pod":
+		// A pod without owner: the scheduler picks a node of the new cluster.
+		delete(spec, "nodeName")
+	case "/Secret":
+		// The token controller writes a new token, signed by the new cluster.
+		if t, _ := obj["type"].(string); t == "kubernetes.io/service-account-token" {
+			delete(obj, "data")
+			delete(obj, "stringData")
+		}
+	case "batch/Job":
+		cleanJobForRestore(spec)
+	case "rbac.authorization.k8s.io/ClusterRole":
+		// The controller fills the rules of an aggregated ClusterRole.
+		if _, ok := obj["aggregationRule"]; ok {
+			delete(obj, "rules")
+		}
+	}
+}
+
+// cleanJobForRestore removes the selector and labels the api-server
+// generates from the uid of a Job; it rejects them for a new Job.
+func cleanJobForRestore(spec map[string]any) {
+	if manual, _ := spec["manualSelector"].(bool); manual {
+		return
+	}
+
+	delete(spec, "selector")
+
+	labels := stringMap(stringMap(stringMap(spec, "template"), fieldMetadata), "labels")
+	for _, label := range []string{"controller-uid", "batch.kubernetes.io/controller-uid", "job-name", "batch.kubernetes.io/job-name"} {
+		delete(labels, label)
+	}
+}

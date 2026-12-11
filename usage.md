@@ -28,6 +28,7 @@ dumpall [command] [global flags] [command flags]
 - [dumpall diff](#dumpall-diff)
 - [dumpall gendocs](#dumpall-gendocs)
 - [dumpall help](#dumpall-help)
+- [dumpall render](#dumpall-render)
 - [dumpall show-common-ignore-config](#dumpall-show-common-ignore-config)
 - [dumpall top-churn](#dumpall-top-churn)
 - [dumpall version](#dumpall-version)
@@ -275,6 +276,39 @@ dumpall help [command] [flags]
 
 ```text
   -h, --help   help for help
+```
+
+## `dumpall render`
+
+Write the resources of a dump (best made with --backup) as one YAML stream to stdout,
+ready for 'kubectl apply --server-side -f -':
+
+- Secrets are decrypted (SOPS: age identities like the sops CLI reads them, e.g. SOPS_AGE_KEY_FILE).
+  SealedSecrets stay SealedSecrets (the controller unseals them), unless --sealed-secrets-key is given.
+- Resources are ordered: CRDs, Namespaces, cluster-scoped resources, ServiceAccounts, Secrets,
+  ConfigMaps, RBAC, Services, ..., the rest, and last webhooks and APIServices.
+- Fields the api-server sets are removed (uid, resourceVersion, status, ownerReferences, the
+  clusterIP of Services, ...).
+- Resources a controller creates (controlling owner reference) and resources Kubernetes creates
+  itself (Nodes, bootstrap RBAC, kube-root-ca.crt, ...) are left out; stderr counts them.
+
+Custom resources need their CRDs established, so restore in two steps:
+
+  dumpall render --crds-only DIR | kubectl apply --server-side -f -
+  kubectl wait --for condition=established crd --all
+  dumpall render --skip-crds DIR | kubectl apply --server-side -f -
+
+```text
+dumpall render <dump-dir> [flags]
+```
+
+### Command Flags
+
+```text
+      --crds-only                    Write only the CustomResourceDefinitions
+  -h, --help                         help for render
+      --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): write SealedSecrets of the dump as Secrets
+      --skip-crds                    Write everything but the CustomResourceDefinitions
 ```
 
 ## `dumpall show-common-ignore-config`

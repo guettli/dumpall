@@ -110,6 +110,17 @@ dumpall -o "$work/enc" --clean-out-dir --dump-secrets --sops-age-recipient "$rec
 ! cmp -s "$work/enc-first.yaml" "$work/enc/$enc_secret" || fail "changed secret kept its old encrypted file"
 kubectl patch secret e2e-secret -n dumpall-e2e -p '{"stringData":{"password":"s3cret"}}' >/dev/null
 
+echo "--- --backup: Secrets encrypted, strict, no normalization"
+! dumpall --backup -o "$work/backup-plain" 2>"$work/backup-plain.log" || fail "--backup without encryption accepted"
+grep -q 'Secrets must be encrypted' "$work/backup-plain.log" || { cat "$work/backup-plain.log"; fail "--backup: unexpected error"; }
+[ ! -e "$work/backup-plain" ] || fail "--backup without encryption wrote a dump"
+! dumpall --backup --sops-age-recipient "$recipient" --skip-owned -o "$work/backup-owned" 2>/dev/null || fail "--backup --skip-owned accepted"
+! dumpall --backup --sops-age-recipient "$recipient" --ignore-config-use-common -o "$work/backup-common" 2>/dev/null ||
+	fail "--backup --ignore-config-use-common accepted"
+dumpall --backup --sops-age-recipient "$recipient" -o "$work/backup"
+grep -q 'ENC\[AES256_GCM' "$work/backup/$enc_secret" || fail "--backup: secret not encrypted"
+grep -q '^backup: true$' "$work/backup/_dumpall_meta.yaml" || fail "--backup not recorded in _dumpall_meta.yaml"
+
 echo "--- --sealed-secrets-cert writes SealedSecrets, unchanged ones keep their file"
 sealed_version=$(cd "$repo" && go list -m -f '{{.Version}}' github.com/bitnami/sealed-secrets)
 kubeseal() { go run "github.com/bitnami/sealed-secrets/cmd/kubeseal@$sealed_version" "$@"; }
@@ -377,5 +388,35 @@ grep -q '^  \*\.broken\.example\.com: ' "$work/broken.log" || { cat "$work/broke
 dumpall --strict --allow-unlisted '*.broken.example.com' -o "$work/broken-allowed" ||
 	fail "--allow-unlisted '*.broken.example.com' did not allow the failed group"
 kubectl delete apiservice v1.broken.example.com >/dev/null
+
+echo "--- render: restore a --backup dump"
+kubectl create configmap owned-by-controller -n dumpall-e2e --from-literal=a=b --dry-run=client -o json |
+	jq '.metadata.ownerReferences=[{apiVersion:"apps/v1",kind:"Deployment",name:"app",uid:"00000000-0000-0000-0000-000000000002",controller:true}]' |
+	kubectl create -f - >/dev/null
+dumpall --backup --sops-age-recipient "$recipient" -o "$work/restore"
+! "$work/dumpall" render "$work/restore" >/dev/null 2>"$work/render-nokey.log" || fail "render decrypted without age key"
+grep -q 'sops decrypt' "$work/render-nokey.log" || { cat "$work/render-nokey.log"; fail "render without key: unexpected error"; }
+render() { SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" render "$@"; }
+render --crds-only "$work/restore" >"$work/crds.yaml" 2>/dev/null
+[ "$(grep '^kind: ' "$work/crds.yaml" | sort -u)" = "kind: CustomResourceDefinition" ] || fail "--crds-only: not only CRDs"
+render --skip-crds "$work/restore" >"$work/rest.yaml" 2>"$work/render.log" || { cat "$work/render.log"; fail "render failed"; }
+grep -q '^Rendered [0-9]* resources' "$work/render.log" || { cat "$work/render.log"; fail "render: no summary"; }
+grep -q 'created by a controller' "$work/render.log" || { cat "$work/render.log"; fail "render: owned ConfigMap not left out"; }
+! grep -q 'name: owned-by-controller' "$work/rest.yaml" || fail "render: owned ConfigMap rendered"
+! grep -q '^kind: CustomResourceDefinition' "$work/rest.yaml" || fail "--skip-crds wrote CRDs"
+[ "$(grep -m1 '^kind: ' "$work/rest.yaml")" = "kind: Namespace" ] || fail "render: Namespaces are not first"
+grep -q 's3cret' "$work/rest.yaml" || fail "render: Secret not decrypted"
+! grep -Eq '^  (uid|resourceVersion|creationTimestamp):' "$work/rest.yaml" || fail "render: server-set metadata left"
+! grep -q '^status:' "$work/rest.yaml" || fail "render: status left"
+! grep -q 'name: kube-root-ca.crt' "$work/rest.yaml" || fail "render: kube-root-ca.crt not left out"
+kubectl delete configmap app-config -n dumpall-e2e >/dev/null
+kubectl delete secret e2e-secret -n dumpall-e2e >/dev/null
+kubectl delete deployment app -n dumpall-e2e >/dev/null
+kubectl delete widget w -n dumpall-e2e >/dev/null
+kubectl apply --server-side --force-conflicts -f "$work/crds.yaml" >/dev/null
+kubectl wait --for condition=established crd --all >/dev/null
+kubectl apply --server-side --force-conflicts -f "$work/rest.yaml" >"$work/apply.log" 2>&1 || { cat "$work/apply.log"; fail "kubectl apply of the rendered dump failed"; }
+SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" diff -s -n dumpall-e2e "$work/restore" >"$work/restore-diff.log" 2>&1 ||
+	{ cat "$work/restore-diff.log"; fail "restored namespace differs from the backup"; }
 
 echo "ok (kubenorm $kubenorm_version)"
