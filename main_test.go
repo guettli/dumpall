@@ -1318,7 +1318,7 @@ func TestReadYAMLFrom_CountsSkips(t *testing.T) {
 	for i, want := range []struct{ reason, kind string }{
 		{"--namespaces: namespace not selected", "ConfigMap"},
 		{skipReasonNoSecrets, "Secret"},
-		{"skipResources[3] in common config", "Pod"},
+		{"skipResources[pods] in common config", "Pod"},
 	} {
 		if row := rows[i]; row.Reason != want.reason || row.Kind != want.kind || !slices.Equal(row.Counts, []int{0, 1}) {
 			t.Errorf("row %d: got %v, want %s %s [0 1]", i, row, want.reason, want.kind)
@@ -1378,7 +1378,7 @@ func TestReadYAMLFrom_MarksUnlistedOnClusterSide(t *testing.T) {
 		"--kind: kind does not match Deployment.apps":    true,
 		"excludeNamespaces tmp-* ConfigMap":              true,
 		skipReasonNoSecrets + " Secret":                  true,
-		"skipResources[3] in common config Pod":          true,
+		"skipResources[pods] in common config Pod":       true,
 		"--namespaces: namespace not selected ConfigMap": false,
 	}
 
@@ -1552,7 +1552,7 @@ func TestRunDiffCore_SkipSummarySides(t *testing.T) {
 
 	// The local dump is old, --read-yaml-from (or the cluster) new.
 	want := "Skipped resources  old  new\n" +
-		"  skipResources[3] in common config\n" +
+		"  skipResources[pods] in common config\n" +
 		"    Pod              1    2\n"
 	if got := summary.String(); got != want {
 		t.Fatalf("expected 1 Pod skipped on the old side and 2 on the new one, got:\n%s", got)
