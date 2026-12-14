@@ -50,17 +50,17 @@ dumpall check-normalized <yaml-file-or-dir> [flags]
 ### Command Flags
 
 ```text
-  -s, --dump-secrets                Include secret values
-      --exclude-namespaces string   Comma-separated list of namespace globs to exclude
-  -h, --help                        help for check-normalized
-      --ignore-config file          Path to a YAML file with additional ignore rules
-      --kind string                 Comma-separated list of kind globs to filter (e.g. 'ConfigMap,Secret')
-  -x, --name-regex string           Only check resources where metadata.name matches this regex
-  -n, --namespaces string           Comma-separated list of namespaces (or globs) to filter; _cluster selects cluster-scoped resources
-      --no-common-ignore-config     Disable the embedded common ignore config
-  -q, --quiet                       Suppress progress output (default true)
-      --skip-name-glob string       Skip resources where metadata.name matches this glob
-  -O, --skip-owned                  Skip resources with an owner reference (controlling or not)
+  -s, --dump-secrets[=true|false]              Include secret values
+      --exclude-namespaces string              Comma-separated list of namespace globs to exclude
+  -h, --help[=true|false]                      help for check-normalized
+      --ignore-config file                     Path to a YAML file with additional ignore rules
+      --kind string                            Comma-separated list of kind globs to filter (e.g. 'ConfigMap,Secret')
+  -x, --name-regex string                      Only check resources where metadata.name matches this regex
+  -n, --namespaces string                      Comma-separated list of namespaces (or globs) to filter; _cluster selects cluster-scoped resources
+      --no-common-ignore-config[=true|false]   Disable the embedded common ignore config
+  -q, --quiet[=true|false]                     Suppress progress output (default true)
+      --skip-name-glob string                  Skip resources where metadata.name matches this glob
+  -O, --skip-owned[=true|false]                Skip resources with an owner reference (controlling or not)
 ```
 
 ## `dumpall completion`
@@ -76,7 +76,7 @@ dumpall completion [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for completion
+  -h, --help[=true|false]   help for completion
 ```
 
 ## `dumpall completion bash`
@@ -110,8 +110,8 @@ dumpall completion bash
 ### Command Flags
 
 ```text
-  -h, --help              help for bash
-      --no-descriptions   disable completion descriptions
+  -h, --help[=true|false]              help for bash
+      --no-descriptions[=true|false]   disable completion descriptions
 ```
 
 ## `dumpall completion fish`
@@ -136,8 +136,8 @@ dumpall completion fish [flags]
 ### Command Flags
 
 ```text
-  -h, --help              help for fish
-      --no-descriptions   disable completion descriptions
+  -h, --help[=true|false]              help for fish
+      --no-descriptions[=true|false]   disable completion descriptions
 ```
 
 ## `dumpall completion help`
@@ -152,7 +152,7 @@ dumpall completion help [command] [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for help
+  -h, --help[=true|false]   help for help
 ```
 
 ## `dumpall completion powershell`
@@ -174,8 +174,8 @@ dumpall completion powershell [flags]
 ### Command Flags
 
 ```text
-  -h, --help              help for powershell
-      --no-descriptions   disable completion descriptions
+  -h, --help[=true|false]              help for powershell
+      --no-descriptions[=true|false]   disable completion descriptions
 ```
 
 ## `dumpall completion zsh`
@@ -211,8 +211,8 @@ dumpall completion zsh [flags]
 ### Command Flags
 
 ```text
-  -h, --help              help for zsh
-      --no-descriptions   disable completion descriptions
+  -h, --help[=true|false]              help for zsh
+      --no-descriptions[=true|false]   disable completion descriptions
 ```
 
 ## `dumpall diff`
@@ -231,22 +231,22 @@ dumpall diff <local-dump-dir> [flags]
 ### Command Flags
 
 ```text
-      --allow-unlisted strings       With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP
-  -s, --dump-secrets                 Include secret values in comparison
-      --exclude-namespaces string    Comma-separated list of namespace globs to exclude
-  -h, --help                         help for diff
-      --ignore-config file           Path to a YAML file with ignore rules
-      --kind string                  Comma-separated list of kind globs to compare (e.g. 'ConfigMap,Secret')
-  -x, --name-regex string            Only compare resources where metadata.name matches this regex
-  -n, --namespaces string            Comma-separated list of namespaces (or globs) to compare; _cluster selects cluster-scoped resources
-      --no-common-ignore-config      Disable the embedded common ignore config (compare raw resources)
-      --no-skip-summary              Do not write the summary of skipped resources to stderr
-  -q, --quiet                        Suppress progress output (default true)
-      --read-yaml-from string        Deprecated, use kubenorm diff. Read YAML from file/dir (source A) instead of connecting to cluster
-      --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML: 'kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml'), to compare the values of SealedSecrets written by --sealed-secrets-cert. Needed with --dump-secrets (-s)
-      --skip-name-glob string        Skip resources where metadata.name matches this glob
-  -O, --skip-owned                   Skip resources with an owner reference (controlling or not)
-      --strict                       Exit with an error if a resource type could not be listed from the cluster (missing RBAC, broken aggregated API, ...), after printing the diff
+      --allow-unlisted strings                 With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP
+  -s, --dump-secrets[=true|false]              Include secret values in comparison
+      --exclude-namespaces string              Comma-separated list of namespace globs to exclude
+  -h, --help[=true|false]                      help for diff
+      --ignore-config file                     Path to a YAML file with ignore rules
+      --kind string                            Comma-separated list of kind globs to compare (e.g. 'ConfigMap,Secret')
+  -x, --name-regex string                      Only compare resources where metadata.name matches this regex
+  -n, --namespaces string                      Comma-separated list of namespaces (or globs) to compare; _cluster selects cluster-scoped resources
+      --no-common-ignore-config[=true|false]   Disable the embedded common ignore config (compare raw resources)
+      --no-skip-summary[=true|false]           Do not write the summary of skipped resources to stderr
+  -q, --quiet[=true|false]                     Suppress progress output (default true)
+      --read-yaml-from string                  Deprecated, use kubenorm diff. Read YAML from file/dir (source A) instead of connecting to cluster
+      --sealed-secrets-key strings             Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML: 'kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml'), to compare the values of SealedSecrets written by --sealed-secrets-cert. Needed with --dump-secrets (-s)
+      --skip-name-glob string                  Skip resources where metadata.name matches this glob
+  -O, --skip-owned[=true|false]                Skip resources with an owner reference (controlling or not)
+      --strict[=true|false]                    Exit with an error if a resource type could not be listed from the cluster (missing RBAC, broken aggregated API, ...), after printing the diff
 ```
 
 ## `dumpall gendocs`
@@ -260,7 +260,7 @@ dumpall gendocs [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for gendocs
+  -h, --help[=true|false]   help for gendocs
 ```
 
 ## `dumpall help`
@@ -275,7 +275,7 @@ dumpall help [command] [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for help
+  -h, --help[=true|false]   help for help
 ```
 
 ## `dumpall render`
@@ -305,11 +305,11 @@ dumpall render <dump-dir> [flags]
 ### Command Flags
 
 ```text
-      --crds-only                    Write only the CustomResourceDefinitions
-  -h, --help                         help for render
+      --crds-only[=true|false]       Write only the CustomResourceDefinitions
+  -h, --help[=true|false]            help for render
       --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): write SealedSecrets of the dump as Secrets
-      --skip-crds                    Write everything but the CustomResourceDefinitions
-  -v, --verbose                      List the resources that were left out, not only their count
+      --skip-crds[=true|false]       Write everything but the CustomResourceDefinitions
+  -v, --verbose[=true|false]         List the resources that were left out, not only their count
 ```
 
 ## `dumpall show-common-ignore-config`
@@ -323,7 +323,7 @@ dumpall show-common-ignore-config [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for show-common-ignore-config
+  -h, --help[=true|false]   help for show-common-ignore-config
 ```
 
 ## `dumpall top-churn`
@@ -343,10 +343,10 @@ dumpall top-churn [<dump-a> <dump-b>] [flags]
 
 ```text
       --dump-wait-dump string[="7m"]   Take two dumps with a wait between them, then compare (default wait: 7m)
-  -h, --help                           help for top-churn
+  -h, --help[=true|false]              help for top-churn
       --kind string                    Comma-separated list of kind globs to dump (for --dump-wait-dump, e.g. 'Deployment,StatefulSet')
   -n, --namespaces string              Comma-separated list of namespaces (or globs) to dump (for --dump-wait-dump); _cluster selects cluster-scoped resources
-      --remove                         Remove the dump directories after comparison (for --dump-wait-dump)
+      --remove[=true|false]            Remove the dump directories after comparison (for --dump-wait-dump)
 ```
 
 ## `dumpall version`
@@ -360,5 +360,5 @@ dumpall version [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for version
+  -h, --help[=true|false]   help for version
 ```

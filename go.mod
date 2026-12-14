@@ -72,7 +72,7 @@ require (
 	github.com/guettli/minisops v0.2.0
 	github.com/hexops/gotextdiff v1.0.3
 	github.com/spf13/cobra v1.10.2
-	github.com/spf13/pflag v1.0.10
+	github.com/spf13/pflag v1.1.0
 	golang.org/x/term v0.48.0
 	k8s.io/apimachinery v0.37.2
 	k8s.io/client-go v0.37.2
