@@ -20,7 +20,7 @@ dumpall talks to the api-server. The normalization (ignore rules, common
 config, output layout) lives in [kubenorm](https://github.com/guettli/kubenorm),
 which dumpall uses as a library. **If you only work with YAML files on disk**
 (Helm output, CI checks, the
-[Rendered Manifests Pattern](https://github.com/guettli/kubenorm#rendered-manifests-pattern)),
+[Rendered Manifests Pattern](https://guettli.github.io/kubenorm/rmp.html)),
 use kubenorm directly: it reads stdin, has `kubenorm norm --check`,
 `kubenorm diff` and `kubenorm explain`, and does not pull in client-go.
 
@@ -395,7 +395,7 @@ Ignore rules are optional and off by default:
 
 `dumpall show-common-ignore-config` prints the common config. The config format
 (`removeFields`, `skipResources`, `excludeNamespaces`, `quantityFields`, ...)
-is documented in the [kubenorm README](https://github.com/guettli/kubenorm#config).
+is documented in the [kubenorm docs](https://guettli.github.io/kubenorm/config.html).
 Use `kubenorm explain` to see which rule changes or drops what.
 
 dumpall reads the CRDs of the cluster, so quantities in custom resources are
@@ -521,7 +521,7 @@ meld out-1 out
 
 ## Pre-Deploy
 
-You use the [Rendered Manifests Pattern](https://github.com/guettli/kubenorm#rendered-manifests-pattern):
+You use the [Rendered Manifests Pattern](https://guettli.github.io/kubenorm/rmp.html):
 your desired state is a tree of YAML files in `zz_rendered/`, and your
 favorite GitOps tool (Flux, Argo CD, Rancher Fleet, ...) applies it.
 
