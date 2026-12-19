@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/guettli/kubenorm/normalize"
@@ -21,19 +22,26 @@ import (
 // The cluster-scoped types --include-related adds. They are stable APIs, so
 // the versions are fixed.
 var (
-	crdsGVR                  = schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
-	clusterRolesGVR          = schema.GroupVersionResource{Group: groupRBAC, Version: "v1", Resource: "clusterroles"}
-	clusterRoleBindingsGVR   = schema.GroupVersionResource{Group: groupRBAC, Version: "v1", Resource: "clusterrolebindings"}
-	storageClassesGVR        = schema.GroupVersionResource{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"}
-	persistentVolumesGVR     = schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumes"}
-	ingressClassesGVR        = schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "ingressclasses"}
-	priorityClassesGVR       = schema.GroupVersionResource{Group: "scheduling.k8s.io", Version: "v1", Resource: "priorityclasses"}
-	runtimeClassesGVR        = schema.GroupVersionResource{Group: "node.k8s.io", Version: "v1", Resource: "runtimeclasses"}
-	mutatingWebhooksGVR      = schema.GroupVersionResource{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "mutatingwebhookconfigurations"}
-	validatingWebhooksGVR    = schema.GroupVersionResource{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingwebhookconfigurations"}
-	apiServicesGVR           = schema.GroupVersionResource{Group: "apiregistration.k8s.io", Version: "v1", Resource: "apiservices"}
+	crdsGVR                = schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
+	clusterRolesGVR        = schema.GroupVersionResource{Group: groupRBAC, Version: "v1", Resource: "clusterroles"}
+	clusterRoleBindingsGVR = schema.GroupVersionResource{Group: groupRBAC, Version: "v1", Resource: "clusterrolebindings"}
+	storageClassesGVR      = schema.GroupVersionResource{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"}
+	persistentVolumesGVR   = schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumes"}
+	ingressClassesGVR      = schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "ingressclasses"}
+	priorityClassesGVR     = schema.GroupVersionResource{Group: "scheduling.k8s.io", Version: "v1", Resource: "priorityclasses"}
+	runtimeClassesGVR      = schema.GroupVersionResource{Group: "node.k8s.io", Version: "v1", Resource: "runtimeclasses"}
+	mutatingWebhooksGVR    = schema.GroupVersionResource{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "mutatingwebhookconfigurations"}
+	validatingWebhooksGVR  = schema.GroupVersionResource{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingwebhookconfigurations"}
+	apiServicesGVR         = schema.GroupVersionResource{Group: "apiregistration.k8s.io", Version: "v1", Resource: "apiservices"}
+	// PersistentVolumes before StorageClasses: a PV names its StorageClass.
 	relatedByNameGVRsInOrder = []schema.GroupVersionResource{
-		clusterRolesGVR, storageClassesGVR, persistentVolumesGVR, ingressClassesGVR, priorityClassesGVR, runtimeClassesGVR,
+		namespacesGVR, clusterRolesGVR, persistentVolumesGVR, storageClassesGVR, ingressClassesGVR, priorityClassesGVR, runtimeClassesGVR,
+	}
+	relatedKinds = map[schema.GroupVersionResource]string{
+		namespacesGVR: "Namespace", clusterRolesGVR: kindClusterRole, persistentVolumesGVR: "PersistentVolume",
+		storageClassesGVR: "StorageClass", ingressClassesGVR: "IngressClass", priorityClassesGVR: "PriorityClass",
+		runtimeClassesGVR: "RuntimeClass", mutatingWebhooksGVR: "MutatingWebhookConfiguration",
+		validatingWebhooksGVR: "ValidatingWebhookConfiguration",
 	}
 )
 
@@ -83,13 +91,15 @@ func (r *relatedRefs) observe(item *unstructured.Unstructured, isNamespaced bool
 
 	if isNamespaced && item.GetNamespace() != "" {
 		r.namespaces[item.GetNamespace()] = struct{}{}
+		// The Namespace object: --kind and --selector may not select it.
+		r.addName(namespacesGVR, item.GetNamespace())
 	}
 
 	obj := item.Object
 
 	switch gk {
 	case schema.GroupKind{Group: groupRBAC, Kind: "RoleBinding"}:
-		if kind, _, _ := unstructured.NestedString(obj, "roleRef", "kind"); kind == "ClusterRole" {
+		if kind, _, _ := unstructured.NestedString(obj, "roleRef", "kind"); kind == kindClusterRole {
 			name, _, _ := unstructured.NestedString(obj, "roleRef", "name")
 			r.addName(clusterRolesGVR, name)
 		}
@@ -183,13 +193,25 @@ func (r *relatedRefs) relatedObjects(client dynamic.Interface) ([]*unstructured.
 		subjects, _, _ := unstructured.NestedSlice(obj, "subjects")
 		for _, s := range subjects {
 			m, ok := s.(map[string]any)
-			if !ok || m["kind"] != "ServiceAccount" {
+			if !ok {
 				continue
 			}
 
-			ns, _ := m["namespace"].(string)
-			if _, ok := r.namespaces[ns]; ok {
-				if kind, _, _ := unstructured.NestedString(obj, "roleRef", "kind"); kind == "ClusterRole" {
+			var ns string
+
+			switch m["kind"] {
+			case "ServiceAccount":
+				ns, _ = m["namespace"].(string)
+			case "Group":
+				// All ServiceAccounts of a namespace.
+				name, _ := m["name"].(string)
+				ns, _ = strings.CutPrefix(name, "system:serviceaccounts:")
+			default:
+				continue
+			}
+
+			if _, ok := r.namespaces[ns]; ok && ns != "" {
+				if kind, _, _ := unstructured.NestedString(obj, "roleRef", "kind"); kind == kindClusterRole {
 					name, _, _ := unstructured.NestedString(obj, "roleRef", "name")
 					r.addName(clusterRolesGVR, name)
 				}
@@ -205,7 +227,7 @@ func (r *relatedRefs) relatedObjects(client dynamic.Interface) ([]*unstructured.
 	}
 
 	for _, gvr := range []schema.GroupVersionResource{mutatingWebhooksGVR, validatingWebhooksGVR} {
-		err = list(gvr, "", func(obj map[string]any) bool {
+		err = list(gvr, relatedKinds[gvr], func(obj map[string]any) bool {
 			webhooks, _, _ := unstructured.NestedSlice(obj, "webhooks")
 			for _, w := range webhooks {
 				m, ok := w.(map[string]any)
@@ -244,6 +266,13 @@ func (r *relatedRefs) relatedObjects(client dynamic.Interface) ([]*unstructured.
 
 		objs = append(objs, got...)
 		unlisted = append(unlisted, u...)
+
+		if gvr == persistentVolumesGVR {
+			for _, pv := range got {
+				name, _, _ := unstructured.NestedString(pv.Object, fieldSpec, "storageClassName")
+				r.addName(storageClassesGVR, name)
+			}
+		}
 	}
 
 	return objs, unlisted, nil
@@ -270,7 +299,7 @@ func (r *relatedRefs) getByName(client dynamic.Interface, gvr schema.GroupVersio
 			continue
 		case err != nil && isUnlistableError(err):
 			// One entry per type is enough.
-			return objs, []unlistedType{{name: resourceTypeName(gvr.GroupResource()), group: gvr.Group, err: err}}, nil
+			return objs, []unlistedType{{name: resourceTypeName(gvr.GroupResource()), group: gvr.Group, kind: relatedKinds[gvr], err: err}}, nil
 		case err != nil:
 			return nil, nil, fmt.Errorf("--include-related: getting %s %s: %w", gvr.Resource, name, err)
 		}
@@ -313,7 +342,12 @@ func writeRelated(client dynamic.Interface, opts *options) error {
 		return err
 	}
 
-	opts.unlisted = append(opts.unlisted, unlisted...)
+	// The dump may have failed to list the type already.
+	for _, u := range unlisted {
+		if !slices.ContainsFunc(opts.unlisted, func(o unlistedType) bool { return o.name == u.name }) {
+			opts.unlisted = append(opts.unlisted, u)
+		}
+	}
 
 	var written []string
 

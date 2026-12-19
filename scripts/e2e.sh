@@ -416,6 +416,8 @@ other=$(find "$work/related/_cluster" -type f -name '*.yaml' | grep -v -e e2e -e
 [ -z "$other" ] || fail "--include-related dumped unrelated resources: $other"
 grep -q '^    CustomResourceDefinition.apiextensions.k8s.io: 1$' "$work/related/_dumpall_meta.yaml" ||
 	{ cat "$work/related/_dumpall_meta.yaml"; fail "--include-related: related resources not counted"; }
+dumpall -o "$work/related-kind" --kind ConfigMap -n dumpall-e2e --include-related
+[ -f "$work/related-kind/_cluster/Namespace/dumpall-e2e.yaml" ] || fail "--include-related --kind: Namespace object missing"
 # Without a selection filter everything is dumped already: no collision.
 dumpall -o "$work/related-all" --include-related
 kubectl label clusterrole e2e-reader dumpall.guettli.github.io/exclude=true >/dev/null

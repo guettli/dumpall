@@ -50,9 +50,10 @@ const (
 
 	appsV1 = "apps/v1"
 
-	fieldMetadata = "metadata"
-	fieldSpec     = "spec"
-	groupRBAC     = "rbac.authorization.k8s.io"
+	fieldMetadata   = "metadata"
+	fieldSpec       = "spec"
+	kindClusterRole = "ClusterRole"
+	groupRBAC       = "rbac.authorization.k8s.io"
 )
 
 var toSkip = map[string][]string{
@@ -396,7 +397,7 @@ use kubenorm directly.`,
 	rootCmd.Flags().StringVarP(&opts.nameRegex, "name-regex", "x", "", "Only dump resources where metadata.name matches this regex")
 	rootCmd.Flags().StringVar(&opts.skipNameGlob, "skip-name-glob", "", "Skip resources where metadata.name matches this glob (e.g. 'foo-*' skips names starting with 'foo-')")
 	rootCmd.Flags().StringVarP(&opts.selector, "selector", "l", "", selectorHelp)
-	rootCmd.Flags().BoolVar(&opts.includeRelated, "include-related", false, "Also dump the cluster-scoped resources the dumped resources need, although --namespaces, --kind, --name-regex or --selector do not select them: the CRDs of custom resources, the ClusterRoleBindings of their ServiceAccounts and the ClusterRoles of those and of RoleBindings, the StorageClasses and PersistentVolumes of PVCs, IngressClasses, PriorityClasses, RuntimeClasses, and the webhook configurations and APIServices backed by their Services. The exclude label, the ignore config and --skip-owned still apply")
+	rootCmd.Flags().BoolVar(&opts.includeRelated, "include-related", false, "Also dump the cluster-scoped resources the dumped resources need, although --namespaces, --kind, --name-regex or --selector do not select them: the Namespace objects, the CRDs of custom resources, the ClusterRoleBindings of their ServiceAccounts and the ClusterRoles of those and of RoleBindings, the StorageClasses and PersistentVolumes of PVCs, IngressClasses, PriorityClasses, RuntimeClasses, and the webhook configurations and APIServices backed by their Services. The exclude label, the ignore config and --skip-owned still apply")
 	rootCmd.Flags().StringVar(&opts.excludeNamespacesCSV, "exclude-namespaces", "", "Comma-separated list of namespace globs to fully exclude (e.g. 'foo-*,test-*'). Drops the Namespace object plus all resources inside; uses fieldSelector to skip those namespaces api-server-side")
 	rootCmd.Flags().Var((*pathValue)(&opts.readYamlFrom), "read-yaml-from", "Deprecated, use kubenorm norm. Read YAML manifests from a file or directory instead of connecting to the api-server.")
 	rootCmd.Flags().Var((*pathValue)(&opts.readResourceNamesFrom), "read-resource-names-from", "Read resource identifiers (kind/namespace/name) from a YAML file or directory and dump only those resources. Useful to dump a specific subset of cluster resources from the api-server.")
