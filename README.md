@@ -138,6 +138,39 @@ kubectl wait --for condition=established crd --all
 dumpall render --skip-crds backup | kubectl apply --server-side -f -
 ```
 
+To restore only some namespaces, or under another name (like
+`velero restore --include-namespaces` and `--namespace-mappings`):
+
+```terminal
+dumpall render -n shop,_cluster --namespace-mapping shop:shop-restore backup | kubectl apply --server-side -f -
+```
+
+`-n` selects by the namespace in the dump (Secrets of other namespaces are
+not decrypted); `_cluster` selects the cluster-scoped resources (CRDs,
+ClusterRoles, webhooks, ...). A Namespace object is selected by its name, so
+`-n shop,_cluster` creates the Namespace `shop` only. Mind that `_cluster`
+also brings webhooks and APIServices whose Services may not be restored: a
+webhook with `failurePolicy: Fail` then blocks applies. render warns about
+`-n` entries and mapping sources that match no namespace of the dump.
+
+`--namespace-mapping OLD:NEW` changes the namespace of the resources, the name
+of the Namespace object, the namespaces that bindings (ServiceAccount
+subjects), PersistentVolume claims, webhooks, CRD conversion webhooks,
+APIServices and admission policy bindings (`paramRef`) refer to, and
+`kubernetes.io/metadata.name` in `namespaceSelector`s (NetworkPolicies,
+webhooks, ...). It does not change namespaces inside strings, like
+`svc.shop.svc.cluster.local` in an env value or a ConfigMap, nor Helm release
+Secrets (`helm` then sees the release in the old namespace). PVCs keep their
+`volumeName`: they bind to the PersistentVolume of the dump.
+
+Rendering into the cluster of the dump (cloning a namespace): the mapped
+cluster-scoped resources (ClusterRoleBindings, PersistentVolumes, webhooks)
+would replace the originals, render warns about each. SealedSecrets (strict or
+namespace-wide scope, dumpall seals strict) only unseal in their namespace:
+with a mapping, render refuses them unless `--sealed-secrets-key` writes them
+as Secrets. render refuses a mapping that makes two rendered resources one
+(`-n shop,db --namespace-mapping shop:db`).
+
 What render does:
 
 - **Decrypts** the SOPS Secrets (age identities like the sops CLI reads them).

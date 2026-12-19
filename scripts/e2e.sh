@@ -561,6 +561,16 @@ kubectl apply --server-side --force-conflicts -f "$work/rest.yaml" >"$work/apply
 SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" diff -s -n dumpall-e2e "$work/restore" >"$work/restore-diff.log" 2>&1 ||
 	{ cat "$work/restore-diff.log"; fail "restored namespace differs from the backup"; }
 
+echo "--- render: -n and --namespace-mapping restore a namespace under another name"
+render -n dumpall-e2e --namespace-mapping dumpall-e2e:dumpall-e2e-copy --skip-crds "$work/restore" >"$work/copy.yaml" 2>/dev/null
+! grep -q 'namespace: dumpall-e2e$' "$work/copy.yaml" || fail "--namespace-mapping: old namespace left"
+! grep -q 'namespace: kube-system$' "$work/copy.yaml" || fail "render -n: other namespace rendered"
+kubectl apply --server-side -f "$work/copy.yaml" >"$work/copy-apply.log" 2>&1 || { cat "$work/copy-apply.log"; fail "apply of the mapped namespace failed"; }
+[ "$(kubectl get configmap app-config -n dumpall-e2e-copy -o jsonpath='{.data}')" = "$(kubectl get configmap app-config -n dumpall-e2e -o jsonpath='{.data}')" ] ||
+	fail "--namespace-mapping: ConfigMap not restored into the new namespace"
+kubectl get widget w -n dumpall-e2e-copy >/dev/null || fail "--namespace-mapping: custom resource not restored"
+! render --namespace-mapping dumpall-e2e:default "$work/restore" >/dev/null 2>&1 || fail "--namespace-mapping onto a namespace of the dump accepted"
+
 echo "--- render: restore into a fresh cluster, like the README says (no --force-conflicts)"
 "$bin/etcd" --data-dir "$work/fresh-etcd" \
 	--listen-client-urls http://127.0.0.1:23791 --advertise-client-urls http://127.0.0.1:23791 \
