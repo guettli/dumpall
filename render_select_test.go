@@ -189,3 +189,146 @@ func TestRunRender_NamespacesAndMapping(t *testing.T) {
 		t.Errorf("want a collision error, got %v", err)
 	}
 }
+
+func TestRunRender_SelectsBeforeDecrypting(t *testing.T) {
+	t.Parallel()
+
+	// Looks SOPS-encrypted, decrypting it fails (no key, broken data).
+	encrypted := "apiVersion: v1\nkind: Secret\nmetadata: {name: s, namespace: db}\nstringData:\n  a: ENC[AES256_GCM,data:x,iv:y,tag:z,type:str]\n" +
+		"sops:\n  mac: ENC[AES256_GCM,data:x,iv:y,tag:z,type:str]\n  version: 3.9.0\n"
+	dir := writeDumpFiles(t, map[string]string{
+		"shop/ConfigMap/cfg.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: shop}\n",
+		"db/Secret/s.yaml":        encrypted,
+	})
+
+	var out, summary bytes.Buffer
+
+	err := runRender(renderOpts{out: &out, summaryOut: &summary}, dir)
+	if err == nil {
+		t.Fatal("test setup: the broken SOPS file decrypted")
+	}
+
+	err = runRender(renderOpts{out: &out, summaryOut: &summary, namespacesCSV: "shop"}, dir)
+	if err != nil {
+		t.Fatalf("-n shop decrypted a Secret of db: %v", err)
+	}
+}
+
+func TestRunRender_NamespaceObjectsWithCluster(t *testing.T) {
+	t.Parallel()
+
+	dir := writeDumpFiles(t, map[string]string{
+		"_cluster/Namespace/shop.yaml":                               "apiVersion: v1\nkind: Namespace\nmetadata: {name: shop}\n",
+		"_cluster/Namespace/db.yaml":                                 "apiVersion: v1\nkind: Namespace\nmetadata: {name: db}\n",
+		"_cluster/rbac.authorization.k8s.io_ClusterRole/reader.yaml": "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata: {name: reader}\n",
+	})
+
+	for csv, want := range map[string][]string{
+		"shop,_cluster": {"name: shop\n", "name: reader\n"},
+		"_cluster":      {"name: shop\n", "name: db\n", "name: reader\n"},
+	} {
+		var out, summary bytes.Buffer
+
+		err := runRender(renderOpts{out: &out, summaryOut: &summary, namespacesCSV: csv}, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, w := range want {
+			if !strings.Contains(out.String(), w) {
+				t.Errorf("-n %s: missing %q in\n%s", csv, w, out.String())
+			}
+		}
+
+		if csv == "shop,_cluster" && strings.Contains(out.String(), "name: db\n") {
+			t.Errorf("-n shop,_cluster rendered the Namespace db:\n%s", out.String())
+		}
+	}
+}
+
+func TestRunRender_SealedSecretMapping(t *testing.T) {
+	t.Parallel()
+
+	sealed := "apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata: {name: s, namespace: shop}\nspec: {encryptedData: {a: AgB=}}\n"
+	dir := writeDumpFiles(t, map[string]string{"shop/bitnami.com_SealedSecret/s.yaml": sealed})
+
+	var out, summary bytes.Buffer
+
+	err := runRender(renderOpts{out: &out, summaryOut: &summary, namespaceMapping: []string{"shop:shop2"}}, dir)
+	if err == nil || !strings.Contains(err.Error(), "--sealed-secrets-key") {
+		t.Fatalf("want an error that points to --sealed-secrets-key, got %v", err)
+	}
+
+	clusterWide := strings.Replace(sealed, "metadata: {", "metadata: {annotations: {sealedsecrets.bitnami.com/cluster-wide: \"true\"}, ", 1)
+	dir = writeDumpFiles(t, map[string]string{"shop/bitnami.com_SealedSecret/s.yaml": clusterWide})
+
+	err = runRender(renderOpts{out: &out, summaryOut: &summary, namespaceMapping: []string{"shop:shop2"}}, dir)
+	if err != nil {
+		t.Fatalf("a cluster-wide SealedSecret can move: %v", err)
+	}
+}
+
+func TestRunRender_Warnings(t *testing.T) {
+	t.Parallel()
+
+	dir := writeDumpFiles(t, map[string]string{
+		"shop/ConfigMap/cfg.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: shop}\n",
+		"_cluster/rbac.authorization.k8s.io_ClusterRoleBinding/b.yaml": "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata: {name: b}\n" +
+			"roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view}\nsubjects: [{kind: ServiceAccount, name: op, namespace: shop}]\n",
+	})
+
+	var out, summary bytes.Buffer
+
+	err := runRender(renderOpts{out: &out, summaryOut: &summary, namespacesCSV: "shpo,shop,_cluster", namespaceMapping: []string{"shop:shop2", "nope:x"}}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []string{
+		`--namespaces: "shpo" matches no namespace of the dump`,
+		`--namespace-mapping: the dump has no namespace "nope"`,
+		"changes the original b (it is cluster-scoped)",
+	} {
+		if !strings.Contains(summary.String(), want) {
+			t.Errorf("missing warning %q in:\n%s", want, summary.String())
+		}
+	}
+
+	// A collision within the selection.
+	dir = writeDumpFiles(t, map[string]string{
+		"shop/ConfigMap/cfg.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: shop}\n",
+		"db/ConfigMap/cfg.yaml":   "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: db}\n",
+	})
+
+	err = runRender(renderOpts{out: &out, summaryOut: &summary, namespacesCSV: "shop", namespaceMapping: []string{"shop:db"}}, dir)
+	if err != nil {
+		t.Fatalf("-n shop: db is not rendered, no collision: %v", err)
+	}
+}
+
+func TestMapNamespaces_Selectors(t *testing.T) {
+	t.Parallel()
+
+	obj := mustDecode(t, `apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: np, namespace: shop}
+spec:
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: shop}}
+    - namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: In, values: [shop, db]}]}
+`)
+
+	if !mapNamespaces(obj, map[string]string{"shop": "shop2"}) {
+		t.Fatal("want changed")
+	}
+
+	b, err := encodeYAML(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Count(string(b), "shop2") != 3 || !strings.Contains(string(b), "- db") {
+		t.Fatalf("selectors not mapped:\n%s", b)
+	}
+}

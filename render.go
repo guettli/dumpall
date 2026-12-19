@@ -205,6 +205,7 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 	)
 
 	leftOut := make(map[string][]string)
+	dumpNamespaces := map[string]struct{}{}
 
 	err := walkDumpFiles(dir, func(p string) error {
 		if filepath.Base(p) == dumpMetaFileName || !strings.HasSuffix(p, ".yaml") {
@@ -216,6 +217,23 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 			return fmt.Errorf("reading %s: %w", p, err)
 		}
 
+		// Select before decrypting: Secrets of other namespaces may need
+		// keys that are not at hand. Metadata is never encrypted.
+		raw, err := decodeK8sYAML(b)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+
+		if raw == nil {
+			return nil
+		}
+
+		dumpNamespaces[dumpNamespace(raw)] = struct{}{}
+
+		if !renderSelected(raw, r.namespaces) {
+			return nil
+		}
+
 		b, err = decryptForRender(p, b, r.sealedKeys)
 		if err != nil {
 			return err
@@ -224,10 +242,6 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 		obj, err := decodeK8sYAML(b)
 		if err != nil {
 			return fmt.Errorf("%s: %w", p, err)
-		}
-
-		if obj == nil || !renderSelected(obj, r.namespaces) {
-			return nil
 		}
 
 		rel, _ := filepath.Rel(dir, p)
@@ -243,8 +257,16 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 			warnings = append(warnings, rel+": "+w)
 		}
 
+		err = checkSealedSecretMapping(obj, r.mapping)
+		if err != nil {
+			return fmt.Errorf("%s: %w", rel, err)
+		}
+
 		cleanForRestore(obj)
-		mapNamespaces(obj, r.mapping)
+
+		if mapNamespaces(obj, r.mapping) && objNamespace(obj) == "" && groupKind(obj) != gkNamespace {
+			warnings = append(warnings, rel+": refers to a mapped namespace; applied to the cluster of the dump, it changes the original "+objName(obj)+" (it is cluster-scoped)")
+		}
 
 		objects = append(objects, renderObject{obj: obj, tier: restoreTier(obj), key: rel})
 
@@ -253,6 +275,8 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 	if err != nil {
 		return nil, nil, nil, err
 	}
+
+	warnings = append(warnings, unmatchedNamespaceWarnings(dumpNamespaces, r)...)
 
 	if len(r.mapping) > 0 {
 		err = checkUniqueAfterMapping(objects)
@@ -336,7 +360,7 @@ const (
 
 var tierByGroupKind = map[string]int{
 	"apiextensions.k8s.io/CustomResourceDefinition": tierCRD,
-	"/Namespace":                            tierNamespace,
+	gkNamespace:                             tierNamespace,
 	"/ServiceAccount":                       tierNamespacedBase,
 	gkSecret:                                tierNamespacedBase,
 	"/ConfigMap":                            tierNamespacedBase,
@@ -476,7 +500,7 @@ func leaveOutReason(obj map[string]any) string {
 		return "Lease: leader election and node heartbeats, runtime state"
 	case str(labels, "kubernetes.io/bootstrapping") == "rbac-defaults":
 		return "RBAC bootstrapped by the api-server (kubernetes.io/bootstrapping=rbac-defaults)"
-	case str(annotations, "apf.kubernetes.io/autoupdate-spec") == "true":
+	case str(annotations, "apf.kubernetes.io/autoupdate-spec") == valueTrue:
 		return "API Priority and Fairness defaults of the api-server (apf.kubernetes.io/autoupdate-spec)"
 	case gk == gkAPIService && str(labels, "kube-aggregator.kubernetes.io/automanaged") != "":
 		return "APIService of a built-in or CRD group (kube-aggregator.kubernetes.io/automanaged)"
