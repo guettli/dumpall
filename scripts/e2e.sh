@@ -517,6 +517,12 @@ dumpall --strict --allow-unlisted '*.broken.example.com' -o "$work/broken-allowe
 	fail "--allow-unlisted '*.broken.example.com' did not allow the failed group"
 kubectl delete apiservice v1.broken.example.com >/dev/null
 
+echo "--- examples/cronjob is valid"
+kubectl apply --server-side -f "$repo/examples/cronjob/dumpall.yaml" >/dev/null || fail "examples/cronjob/dumpall.yaml does not apply"
+kubectl auth can-i list secrets --as system:serviceaccount:dumpall:dumpall >/dev/null || fail "example ClusterRole cannot list"
+! kubectl auth can-i delete configmaps --as system:serviceaccount:dumpall:dumpall >/dev/null || fail "example ClusterRole is not read-only"
+kubectl delete -f "$repo/examples/cronjob/dumpall.yaml" --wait=false >/dev/null
+
 echo "--- render: restore a --backup dump"
 # Owned state (an operator's Secret, a CA, ...) is kept, derived objects
 # (ControllerRevisions, Pods, ...) are left out.
