@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/guettli/kubenorm/normalize"
 	"github.com/guettli/minisops"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -20,6 +21,12 @@ type renderOpts struct {
 	sealedKeys []string
 	crdsOnly   bool
 	skipCRDs   bool
+	// namespacesCSV / namespaces: --namespaces, the namespaces of the dump
+	// to render. namespaceMapping / mapping: --namespace-mapping.
+	namespacesCSV    string
+	namespaces       []string
+	namespaceMapping []string
+	mapping          map[string]string
 	// out receives the YAML stream; nil: stdout (refused if a terminal).
 	out io.Writer
 	// summaryOut receives what was left out; nil: stderr.
@@ -56,6 +63,8 @@ func buildRenderCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&r.sealedKeys, "sealed-secrets-key", nil, "Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): write SealedSecrets of the dump as Secrets")
 	cmd.Flags().BoolVar(&r.crdsOnly, "crds-only", false, "Write only the CustomResourceDefinitions")
 	cmd.Flags().BoolVar(&r.skipCRDs, "skip-crds", false, "Write everything but the CustomResourceDefinitions")
+	cmd.Flags().StringVarP(&r.namespacesCSV, "namespaces", "n", "", "Render only the resources of these namespaces of the dump (comma-separated, globs); _cluster selects the cluster-scoped resources (CRDs, ClusterRoles, ...). A Namespace object counts as its namespace")
+	cmd.Flags().StringSliceVar(&r.namespaceMapping, "namespace-mapping", nil, "Restore namespaces under another name, OLD:NEW (comma-separated or repeated), like velero restore --namespace-mappings. Changes the namespace of the resources, the Namespace objects, and the namespaces that bindings, PersistentVolumes, webhooks and APIServices refer to; not namespaces inside strings (DNS names in env values or ConfigMaps)")
 	cmd.Flags().BoolVarP(&r.verbose, "verbose", "v", false, "List the resources that were left out, not only their count")
 
 	return cmd
@@ -71,6 +80,18 @@ type renderObject struct {
 func runRender(r renderOpts, dir string) error {
 	if r.crdsOnly && r.skipCRDs {
 		return errors.New("--crds-only and --skip-crds are mutually exclusive")
+	}
+
+	var err error
+
+	r.namespaces, err = normalize.ParseNamespacesCSV(r.namespacesCSV)
+	if err != nil {
+		return fmt.Errorf("parsing --namespaces: %w", err)
+	}
+
+	r.mapping, err = parseNamespaceMapping(r.namespaceMapping)
+	if err != nil {
+		return err
 	}
 
 	out := r.out
@@ -100,7 +121,7 @@ func runRender(r renderOpts, dir string) error {
 		fmt.Fprintf(summaryOut, "Warning: the dump lacks resource types that could not be listed: %s\n", strings.Join(meta.Unlisted, ", "))
 	}
 
-	objects, leftOut, warnings, err := readRenderObjects(dir, r.sealedKeys)
+	objects, leftOut, warnings, err := readRenderObjects(dir, r)
 	if err != nil {
 		return err
 	}
@@ -177,7 +198,7 @@ func writeLeftOut(w io.Writer, leftOut map[string][]string, verbose bool) {
 	}
 }
 
-func readRenderObjects(dir string, sealedKeys []string) ([]renderObject, map[string][]string, []string, error) {
+func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]string, []string, error) {
 	var (
 		objects  []renderObject
 		warnings []string
@@ -195,7 +216,7 @@ func readRenderObjects(dir string, sealedKeys []string) ([]renderObject, map[str
 			return fmt.Errorf("reading %s: %w", p, err)
 		}
 
-		b, err = decryptForRender(p, b, sealedKeys)
+		b, err = decryptForRender(p, b, r.sealedKeys)
 		if err != nil {
 			return err
 		}
@@ -205,7 +226,7 @@ func readRenderObjects(dir string, sealedKeys []string) ([]renderObject, map[str
 			return fmt.Errorf("%s: %w", p, err)
 		}
 
-		if obj == nil {
+		if obj == nil || !renderSelected(obj, r.namespaces) {
 			return nil
 		}
 
@@ -223,6 +244,7 @@ func readRenderObjects(dir string, sealedKeys []string) ([]renderObject, map[str
 		}
 
 		cleanForRestore(obj)
+		mapNamespaces(obj, r.mapping)
 
 		objects = append(objects, renderObject{obj: obj, tier: restoreTier(obj), key: rel})
 
@@ -230,6 +252,13 @@ func readRenderObjects(dir string, sealedKeys []string) ([]renderObject, map[str
 	})
 	if err != nil {
 		return nil, nil, nil, err
+	}
+
+	if len(r.mapping) > 0 {
+		err = checkUniqueAfterMapping(objects)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 
 	sort.SliceStable(objects, func(i, j int) bool {
@@ -247,7 +276,7 @@ func readRenderObjects(dir string, sealedKeys []string) ([]renderObject, map[str
 
 // restoreWarning tells what needs care when the resource is restored.
 func restoreWarning(obj map[string]any) string {
-	if groupKind(obj) != "/PersistentVolume" {
+	if groupKind(obj) != gkPersistentVolume {
 		return ""
 	}
 
@@ -325,14 +354,16 @@ var tierByGroupKind = map[string]int{
 	"admissionregistration.k8s.io/ValidatingAdmissionPolicyBinding": tierLast,
 	"admissionregistration.k8s.io/MutatingAdmissionPolicy":          tierLast,
 	"admissionregistration.k8s.io/MutatingAdmissionPolicyBinding":   tierLast,
-	"apiregistration.k8s.io/APIService":                             tierLast,
+	gkAPIService: tierLast,
 }
 
 const (
-	gkService = "/Service"
-	gkSecret  = "/Secret"
-	gkPod     = "/Pod"
-	gkJob     = "batch/Job"
+	gkService          = "/Service"
+	gkPersistentVolume = "/PersistentVolume"
+	gkAPIService       = "apiregistration.k8s.io/APIService"
+	gkSecret           = "/Secret"
+	gkPod              = "/Pod"
+	gkJob              = "batch/Job"
 )
 
 func groupKind(obj map[string]any) string {
@@ -447,7 +478,7 @@ func leaveOutReason(obj map[string]any) string {
 		return "RBAC bootstrapped by the api-server (kubernetes.io/bootstrapping=rbac-defaults)"
 	case str(annotations, "apf.kubernetes.io/autoupdate-spec") == "true":
 		return "API Priority and Fairness defaults of the api-server (apf.kubernetes.io/autoupdate-spec)"
-	case gk == "apiregistration.k8s.io/APIService" && str(labels, "kube-aggregator.kubernetes.io/automanaged") != "":
+	case gk == gkAPIService && str(labels, "kube-aggregator.kubernetes.io/automanaged") != "":
 		return "APIService of a built-in or CRD group (kube-aggregator.kubernetes.io/automanaged)"
 	case str(labels, "addonmanager.kubernetes.io/mode") != "":
 		return "managed by the addon manager of the cluster (addonmanager.kubernetes.io/mode)"
@@ -550,7 +581,7 @@ func cleanForRestore(obj map[string]any) {
 			delete(spec, "clusterIP")
 			delete(spec, "clusterIPs")
 		}
-	case "/PersistentVolume":
+	case gkPersistentVolume:
 		claimRef := stringMap(spec, "claimRef")
 		delete(claimRef, "uid")
 		delete(claimRef, "resourceVersion")

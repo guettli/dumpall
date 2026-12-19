@@ -138,6 +138,23 @@ kubectl wait --for condition=established crd --all
 dumpall render --skip-crds backup | kubectl apply --server-side -f -
 ```
 
+To restore only some namespaces, or under another name (like
+`velero restore --include-namespaces` and `--namespace-mappings`):
+
+```terminal
+dumpall render -n shop,_cluster --namespace-mapping shop:shop-restore backup | kubectl apply --server-side -f -
+```
+
+`-n` selects by the namespace in the dump; `_cluster` selects the
+cluster-scoped resources (CRDs, ClusterRoles, ...), a Namespace object counts
+as its namespace. `--namespace-mapping OLD:NEW` changes the namespace of the
+resources, the name of the Namespace object, and the namespaces that
+bindings (ServiceAccount subjects), PersistentVolume claims, webhooks, CRD
+conversion webhooks and APIServices refer to. It does not change namespaces
+inside strings, like `svc.shop.svc.cluster.local` in an env value or a
+ConfigMap. render refuses a mapping that makes two resources one (mapping
+`shop` onto a namespace that is in the dump too).
+
 What render does:
 
 - **Decrypts** the SOPS Secrets (age identities like the sops CLI reads them).
