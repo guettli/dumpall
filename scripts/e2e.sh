@@ -176,6 +176,13 @@ echo "--- --namespaces and --name-regex"
 dumpall -o "$work/filtered" --namespaces dumpall-e2e --name-regex '^app-config$'
 count=$(find "$work/filtered" -type f ! -name _dumpall_meta.yaml | wc -l)
 [ "$count" = 1 ] || { find "$work/filtered" -type f; fail "want 1 file, got $count"; }
+meta=$work/filtered/_dumpall_meta.yaml
+grep -q '^resourceCount: 1$' "$meta" || { cat "$meta"; fail "resourceCount not in _dumpall_meta.yaml"; }
+grep -q '^    ConfigMap: 1$' "$meta" || { cat "$meta"; fail "counts per kind not in _dumpall_meta.yaml"; }
+grep -q '^serverVersion: v1\.' "$meta" || { cat "$meta"; fail "serverVersion not in _dumpall_meta.yaml"; }
+grep -q '^context: e2e$' "$meta" || { cat "$meta"; fail "context not in _dumpall_meta.yaml"; }
+grep -q '^    name-regex: \^app-config\$$' "$meta" || { cat "$meta"; fail "flags not in _dumpall_meta.yaml"; }
+! grep -q '^    \(quiet\|out-dir\):' "$meta" || { cat "$meta"; fail "flags that do not change the dump recorded"; }
 
 echo "--- --exclude-namespaces"
 dumpall -o "$work/excluded" --exclude-namespaces 'dumpall-*' >"$work/excluded.log" 2>&1
