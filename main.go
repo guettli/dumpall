@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -98,9 +99,10 @@ type dumpMeta struct {
 	// Flags: the flags that select or change what the dump contains, as
 	// given on the command line (see recordedFlags).
 	Flags map[string]string `yaml:"flags,omitempty"`
-	// ResourceCount: the number of resources written; Resources: per kind
-	// (Kind.group, Kind for the core group).
-	ResourceCount int            `yaml:"resourceCount"`
+	// ResourceCount: the number of resources written, nil for a dump of an
+	// older dumpall; Resources: per kind of the cluster resource (Kind.group,
+	// Kind for the core group; a Secret written as SealedSecret is a Secret).
+	ResourceCount *int           `yaml:"resourceCount,omitempty"`
 	Resources     map[string]int `yaml:"resources,omitempty"`
 }
 
@@ -725,7 +727,7 @@ func runDump(opts *options) error {
 		Context:           contextName(opts.kubeconfig),
 		ServerVersion:     serverVersion,
 		Flags:             opts.flags,
-		ResourceCount:     sumCounts(opts.resourceCounts),
+		ResourceCount:     new(sumCounts(opts.resourceCounts)),
 		Resources:         opts.resourceCounts,
 	})
 	if err != nil {
@@ -2044,6 +2046,10 @@ func startWriteWorkers(opts *options) (chan resourceWriteJob, chan processingEve
 			}()
 
 			for job := range writeJobs {
+				// Before processUnstructured, which may change the object
+				// (normalization, sealing).
+				kind := kindKey(job.item)
+
 				filePath, err := processUnstructured(job.item, job.isNamespaced, opts)
 				if err != nil {
 					events <- processingEvent{
@@ -2055,7 +2061,7 @@ func startWriteWorkers(opts *options) (chan resourceWriteJob, chan processingEve
 
 				events <- processingEvent{
 					writtenFile: filePath,
-					kind:        kindKey(job.item),
+					kind:        kind,
 				}
 			}
 		}()
@@ -2460,6 +2466,11 @@ func writeDumpMeta(outputDir string, m dumpMeta) error {
 // --kubeconfig is a local path.
 var unrecordedFlags = []string{"out-dir", "quiet", "clean-out-dir", "remove-out-dir", "kubeconfig", "context"}
 
+// pathFlags take a local path or a URL: _dumpall_meta.yaml records only the
+// file name or the host, so a dump in git shows no home directory or
+// credentials of a URL. (--read-yaml-from writes no _dumpall_meta.yaml.)
+var pathFlags = []string{"ignore-config", "read-resource-names-from", "sealed-secrets-cert"}
+
 // recordedFlags returns the flags given on the command line, for
 // _dumpall_meta.yaml: a dump tells how it was made.
 func recordedFlags(flags *pflag.FlagSet) map[string]string {
@@ -2470,7 +2481,16 @@ func recordedFlags(flags *pflag.FlagSet) map[string]string {
 			return
 		}
 
-		recorded[f.Name] = f.Value.String()
+		value := f.Value.String()
+		if sv, ok := f.Value.(pflag.SliceValue); ok {
+			value = strings.Join(sv.GetSlice(), ",")
+		}
+
+		if slices.Contains(pathFlags, f.Name) {
+			value = redactPath(value)
+		}
+
+		recorded[f.Name] = value
 	})
 
 	if len(recorded) == 0 {
@@ -2478,6 +2498,16 @@ func recordedFlags(flags *pflag.FlagSet) map[string]string {
 	}
 
 	return recorded
+}
+
+// redactPath shortens a local path to its file name and a URL to its host.
+func redactPath(value string) string {
+	u, err := url.Parse(value)
+	if err == nil && u.Scheme != "" && u.Host != "" {
+		return u.Scheme + "://" + u.Hostname() + "/..."
+	}
+
+	return filepath.Base(value)
 }
 
 // kindKey names the kind of item for the counts of _dumpall_meta.yaml:

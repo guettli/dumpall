@@ -1862,14 +1862,22 @@ func TestRecordedFlags(t *testing.T) {
 
 	cmd := buildRootCmd()
 
-	err := cmd.ParseFlags([]string{"-n", "a,b", "--quiet", "-o", "dir", "--context", "c", "--skip-owned"})
+	err := cmd.ParseFlags([]string{
+		"-n", "a,b", "--quiet", "-o", "dir", "--context", "c", "--skip-owned",
+		"--allow-unlisted", "x.y", "--allow-unlisted", "*.z",
+		"--ignore-config", "/home/alice/work/rules.yaml",
+		"--sealed-secrets-cert", "https://user:tok@certs.example.com/cert.pem?token=t",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	got := recordedFlags(cmd.Flags())
 
-	want := map[string]string{"namespaces": "a,b", "skip-owned": "true"}
+	want := map[string]string{ //nolint:gosec // flag values, no credentials
+		"namespaces": "a,b", "skip-owned": "true", "allow-unlisted": "x.y,*.z",
+		"ignore-config": "rules.yaml", "sealed-secrets-cert": "https://certs.example.com/...",
+	}
 	if !maps.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -1903,7 +1911,7 @@ func TestDumpMeta_RoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	want := dumpMeta{
 		ClusterHost: "https://h", DumpallVersion: "v1.2.3", Context: "prod", ServerVersion: "v1.37.0",
-		Flags: map[string]string{"kind": "ConfigMap"}, ResourceCount: 3,
+		Flags: map[string]string{"kind": "ConfigMap"}, ResourceCount: new(3),
 		Resources: map[string]int{"ConfigMap": 2, "Deployment.apps": 1},
 	}
 
@@ -1920,5 +1928,36 @@ func TestDumpMeta_RoundTrip(t *testing.T) {
 	got.DumpedAt = time.Time{}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestConsumeProcessingEvents_CountsWrittenResources(t *testing.T) {
+	t.Parallel()
+
+	sent := []processingEvent{
+		{writtenFile: "a", kind: "ConfigMap"},
+		{writtenFile: "b", kind: "ConfigMap"},
+		{writtenFile: "c", kind: "Deployment.apps"},
+		{unlisted: &unlistedType{name: "x.y"}},
+		{err: errors.New("write failed")},
+	}
+
+	events := make(chan processingEvent, len(sent))
+	for _, e := range sent {
+		events <- e
+	}
+
+	close(events)
+
+	opts := &options{quiet: true}
+
+	n, err := consumeProcessingEvents(events, opts)
+	if err == nil {
+		t.Fatal("want the write error")
+	}
+
+	want := map[string]int{"ConfigMap": 2, "Deployment.apps": 1}
+	if n != 3 || !maps.Equal(opts.resourceCounts, want) {
+		t.Fatalf("got %d files, counts %v; want 3, %v", n, opts.resourceCounts, want)
 	}
 }

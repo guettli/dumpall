@@ -525,18 +525,19 @@ made, so a dump found months later is self-describing:
 ```yaml
 dumpedAt: 2026-12-19T10:00:00Z
 clusterHost: https://10.0.0.1:6443
+unlisted:               # types that could not be listed, see --strict
+    - deployments.apps
 dumpallVersion: v0.70.0
 context: prod
 serverVersion: v1.34.2
-flags:              # the flags given that change what the dump contains
-  namespaces: shop
-  skip-owned: "true"
+flags:                  # the flags given, except -o, -q, --clean-out-dir, --kubeconfig and --context
+    namespaces: shop
+    skip-owned: "true"
+    ignore-config: rules.yaml   # paths: only the file name; URLs: only the host
 resourceCount: 42
-resources:          # per kind (Kind.group, Kind for the core group)
-  ConfigMap: 7
-  Deployment.apps: 3
-unlisted:           # types that could not be listed, see --strict
-  - deployments.apps
+resources:              # per kind (Kind.group, Kind for the core group)
+    ConfigMap: 7
+    Deployment.apps: 3
 ```
 
 ## See Changes
