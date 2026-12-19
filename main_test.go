@@ -1695,3 +1695,122 @@ func TestWriteYAML_PlaintextCredentialsWithSOPS(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLabelSkip(t *testing.T) {
+	t.Parallel()
+
+	opts := finalizedOpts(t, &options{selector: "tier=web"})
+	noSelector := finalizedOpts(t, &options{})
+
+	item := func(l map[string]string) *unstructured.Unstructured {
+		u := &unstructured.Unstructured{}
+		u.SetLabels(l)
+
+		return u
+	}
+
+	for _, tc := range []struct {
+		name   string
+		labels map[string]string
+		opts   *options
+		want   string
+	}{
+		{"match", map[string]string{"tier": "web"}, opts, ""},
+		{"no match", map[string]string{"tier": "db"}, opts, skipReasonSelector},
+		{"no labels", nil, opts, skipReasonSelector},
+		{"excluded although matching", map[string]string{"tier": "web", excludeLabel: "true"}, opts, skipReasonExcludeLabel},
+		{"excluded without selector", map[string]string{excludeLabel: "true"}, noSelector, skipReasonExcludeLabel},
+		{"exclude label not true", map[string]string{excludeLabel: "false"}, noSelector, ""},
+	} {
+		if got := labelSkip(item(tc.labels), tc.opts).Reason; got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestFinalizeOpts_InvalidSelector(t *testing.T) {
+	t.Parallel()
+
+	err := finalizeOpts(&options{selector: "tier in ("})
+	if err == nil || !strings.Contains(err.Error(), "--selector") {
+		t.Fatalf("want a --selector error, got %v", err)
+	}
+}
+
+func TestJoinLabelSelectors(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		in   []string
+		want string
+	}{
+		{[]string{"", ""}, ""},
+		{[]string{"a=b", ""}, "a=b"},
+		{[]string{"", " c!=d "}, "c!=d"},
+		{[]string{"a=b", "c!=d"}, "a=b,c!=d"},
+	} {
+		if got := joinLabelSelectors(tc.in...); got != tc.want {
+			t.Errorf("joinLabelSelectors(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestReadYAMLFrom_SelectorAndExcludeLabel(t *testing.T) {
+	t.Parallel()
+
+	inputDir := t.TempDir()
+	outputDir := filepath.Join(t.TempDir(), "out")
+
+	input := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n  namespace: demo\n  labels: {tier: web}\n---\n" +
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: db\n  namespace: demo\n  labels: {tier: db}\n---\n" +
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: excluded\n  namespace: demo\n  labels: {tier: web, " + excludeLabel + ": \"true\"}\n"
+
+	err := os.WriteFile(filepath.Join(inputDir, "all.yaml"), []byte(input), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	skips := normalize.NewSkipCounts("old", "new")
+	opts := finalizedOpts(t, &options{outputDir: outputDir, quiet: true, selector: "tier=web"})
+	opts.skips, opts.skipColumn = skips, 0
+
+	err = readYAMLFrom(inputDir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := findYAMLFiles(outputDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(files) != 1 || !strings.HasSuffix(files[0], filepath.Join("demo", "ConfigMap", "web.yaml")) {
+		t.Fatalf("want only demo/ConfigMap/web.yaml, got %v", files)
+	}
+
+	reasons := map[string]int{}
+	for _, row := range skips.Rows() {
+		reasons[row.Reason] += row.Counts[0]
+	}
+
+	if reasons[skipReasonSelector] != 1 || reasons[skipReasonExcludeLabel] != 1 {
+		t.Fatalf("want one skip per label reason, got %v", reasons)
+	}
+}
+
+func TestCountsSkip_SelectorNotCountedOnClusterSide(t *testing.T) {
+	t.Parallel()
+
+	opts := finalizedOpts(t, &options{selector: "tier=web"})
+	item := &unstructured.Unstructured{}
+	item.SetAPIVersion("v1")
+	item.SetKind("ConfigMap")
+
+	if opts.countsSkip(normalize.Skip{Reason: skipReasonSelector}, item, true) {
+		t.Fatal("the api-server side filters by --selector, it cannot count those skips")
+	}
+
+	if !opts.countsSkip(normalize.Skip{Reason: skipReasonExcludeLabel}, item, true) {
+		t.Fatal("the api-server side lists resources with the exclude label, it counts them")
+	}
+}

@@ -148,10 +148,14 @@ type options struct {
 	nameRegex             string
 	skipNameGlob          string
 	excludeNamespacesCSV  string
-	comment               string
-	fileName              string
-	dir                   string
-	namespaceFilter       []string
+	// selector: --selector, a label selector; labelSelector is it parsed
+	// (see finalizeOpts), nil without --selector.
+	selector        string
+	labelSelector   labels.Selector
+	comment         string
+	fileName        string
+	dir             string
+	namespaceFilter []string
 	// unmatchedNamespaces are the --namespaces entries that matched no
 	// resource read by readYAMLFrom.
 	unmatchedNamespaces []string
@@ -352,6 +356,7 @@ use kubenorm directly.`,
 	rootCmd.Flags().StringVar(&opts.kindFilterCSV, "kind", "", "Comma-separated list of kind globs to dump (e.g. 'ConfigMap,Secret,Cluster*')")
 	rootCmd.Flags().StringVarP(&opts.nameRegex, "name-regex", "x", "", "Only dump resources where metadata.name matches this regex")
 	rootCmd.Flags().StringVar(&opts.skipNameGlob, "skip-name-glob", "", "Skip resources where metadata.name matches this glob (e.g. 'foo-*' skips names starting with 'foo-')")
+	rootCmd.Flags().StringVarP(&opts.selector, "selector", "l", "", selectorHelp)
 	rootCmd.Flags().StringVar(&opts.excludeNamespacesCSV, "exclude-namespaces", "", "Comma-separated list of namespace globs to fully exclude (e.g. 'foo-*,test-*'). Drops the Namespace object plus all resources inside; uses fieldSelector to skip those namespaces api-server-side")
 	rootCmd.Flags().Var((*pathValue)(&opts.readYamlFrom), "read-yaml-from", "Deprecated, use kubenorm norm. Read YAML manifests from a file or directory instead of connecting to the api-server.")
 	rootCmd.Flags().Var((*pathValue)(&opts.readResourceNamesFrom), "read-resource-names-from", "Read resource identifiers (kind/namespace/name) from a YAML file or directory and dump only those resources. Useful to dump a specific subset of cluster resources from the api-server.")
@@ -452,6 +457,15 @@ func finalizeOpts(opts *options) error {
 	}
 
 	opts.kindFilter = kindFilter
+
+	opts.labelSelector = nil
+
+	if strings.TrimSpace(opts.selector) != "" {
+		opts.labelSelector, err = labels.Parse(opts.selector)
+		if err != nil {
+			return fmt.Errorf("parsing --selector: %w", err)
+		}
+	}
 
 	_, err = normalize.ParseNameRegex(opts.nameRegex)
 	if err != nil {
@@ -679,6 +693,7 @@ type diffOpts struct {
 	nameRegex            string
 	skipNameGlob         string
 	excludeNamespacesCSV string
+	selector             string
 	ignoreConfigFile     string
 	sealedKeys           []string
 	dumpSecrets          bool
@@ -698,6 +713,8 @@ type diffOpts struct {
 }
 
 const (
+	selectorHelp      = "Only dump resources whose labels match this label selector, like kubectl get -l (e.g. 'app=web,tier!=cache'). The api-server filters, so other resources are not transferred. Resources labeled " + excludeLabel + "=true are never dumped"
+	diffSelectorHelp  = "Only compare resources whose labels match this label selector, like kubectl get -l (e.g. 'app=web')"
 	noSkipSummaryHelp = "Do not write the summary of skipped resources to stderr"
 	diffStrictHelp    = "Exit with an error if a resource type could not be listed from the cluster (missing RBAC, broken aggregated API, ...), after printing the diff"
 	allowUnlistedHelp = "With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP"
@@ -730,6 +747,7 @@ func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	cmd.Flags().StringVar(&d.kindFilterCSV, "kind", "", "Comma-separated list of kind globs to compare (e.g. 'ConfigMap,Secret')")
 	cmd.Flags().StringVarP(&d.nameRegex, "name-regex", "x", "", "Only compare resources where metadata.name matches this regex")
 	cmd.Flags().StringVar(&d.skipNameGlob, "skip-name-glob", "", "Skip resources where metadata.name matches this glob")
+	cmd.Flags().StringVarP(&d.selector, "selector", "l", "", diffSelectorHelp)
 	cmd.Flags().StringVar(&d.excludeNamespacesCSV, "exclude-namespaces", "", "Comma-separated list of namespace globs to exclude")
 	cmd.Flags().Var((*fileValue)(&d.ignoreConfigFile), "ignore-config", "Path to a YAML file with ignore rules")
 	cmd.Flags().BoolVar(&d.noCommonIgnoreConfig, "no-common-ignore-config", false, "Disable the embedded common ignore config (compare raw resources)")
@@ -760,6 +778,7 @@ func runDiff(args []string) error {
 	fs.StringVar(&d.kindFilterCSV, "kind", "", "Comma-separated list of kind globs to compare (e.g. 'ConfigMap,Secret')")
 	fs.StringVarP(&d.nameRegex, "name-regex", "x", "", "Only compare resources where metadata.name matches this regex")
 	fs.StringVar(&d.skipNameGlob, "skip-name-glob", "", "Skip resources where metadata.name matches this glob")
+	fs.StringVarP(&d.selector, "selector", "l", "", diffSelectorHelp)
 	fs.StringVar(&d.excludeNamespacesCSV, "exclude-namespaces", "", "Comma-separated list of namespace globs to exclude")
 	fs.Var((*fileValue)(&d.ignoreConfigFile), "ignore-config", "Path to a YAML file with ignore rules")
 	fs.BoolVar(&d.noCommonIgnoreConfig, "no-common-ignore-config", false, "Disable the embedded common ignore config (compare raw resources)")
@@ -830,6 +849,7 @@ func runDiffCore(d diffOpts, localDumpDir string) error {
 			nameRegex:             d.nameRegex,
 			skipNameGlob:          d.skipNameGlob,
 			excludeNamespacesCSV:  d.excludeNamespacesCSV,
+			selector:              d.selector,
 			ignoreConfigFile:      d.ignoreConfigFile,
 			dumpSecrets:           d.dumpSecrets,
 			secretsAsStringData:   true,
@@ -1239,6 +1259,12 @@ func readYAMLFrom(path string, opts *options) error {
 			if opts.skips != nil {
 				opts.skips.MarkUncounted(opts.clusterSide.skipColumn, skip, u)
 			}
+		case labelSkip(u, opts).Reason != "":
+			// Before Process: the ignore config may remove labels the
+			// api-server side selected by.
+			skip := labelSkip(u, opts)
+			opts.countSkip(skip, u)
+			opts.countUnlisted(skip, u, r.Namespaced())
 		case opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1":
 			skip := normalize.Skip{Reason: skipReasonNoSecrets}
 			opts.countSkip(skip, u)
@@ -1673,6 +1699,12 @@ func (o *options) countsSkip(skip normalize.Skip, item *unstructured.Unstructure
 		return false
 	}
 
+	if skip.Reason == skipReasonSelector {
+		// The api-server filters by --selector: a dump from it never sees
+		// the resources the selector drops.
+		return false
+	}
+
 	return !isNamespaced || !strings.HasPrefix(skip.Reason, "excludeNamespaces") || o.unfilteredKinds.has(gk)
 }
 
@@ -1868,7 +1900,7 @@ func servicesWithSelector(client dynamic.Interface, fieldSelector string) (map[t
 }
 
 func enqueueGVRItems(client dynamic.Interface, job gvrListJob, opts *options, writeJobs chan<- resourceWriteJob) error {
-	listOpts := meta.ListOptions{LabelSelector: labelSelectors[job.gvr.Resource]}
+	listOpts := meta.ListOptions{LabelSelector: joinLabelSelectors(labelSelectors[job.gvr.Resource], opts.selector)}
 	if job.isNamespaced && opts.excludeFieldSelector != "" {
 		listOpts.FieldSelector = opts.excludeFieldSelector
 	}
@@ -1920,6 +1952,11 @@ func enqueueGVRItems(client dynamic.Interface, job gvrListJob, opts *options, wr
 				opts.skips.MarkUncounted(0, skip, &item)
 			}
 
+			continue
+		}
+
+		if skip := labelSkip(&item, opts); skip.Reason != "" {
+			opts.countSkip(skip, &item)
 			continue
 		}
 
@@ -2255,7 +2292,44 @@ const (
 	skipReasonNoSecrets     = "Secret, the cluster side has none without --dump-secrets" //nolint:gosec // a message, no credential
 	skipReasonUnlisted      = "type could not be listed from the cluster"
 	skipReasonUnlistedLocal = "type could not be listed when the local dump was taken"
+	skipReasonSelector      = "--selector: labels do not match"
+	skipReasonExcludeLabel  = "labeled " + excludeLabel + "=true"
 )
+
+// excludeLabel: a resource with this label set to "true" is never dumped,
+// like velero.io/exclude-from-backup for Velero.
+const excludeLabel = "dumpall.guettli.github.io/exclude"
+
+// labelSkip tells whether item is dropped for its labels: excludeLabel, or
+// not matching --selector. The zero Skip if it is kept. It must see the
+// labels before normalization (the ignore config may remove some).
+func labelSkip(item *unstructured.Unstructured, opts *options) normalize.Skip {
+	itemLabels := item.GetLabels()
+
+	if itemLabels[excludeLabel] == "true" {
+		return normalize.Skip{Reason: skipReasonExcludeLabel}
+	}
+
+	if opts.labelSelector != nil && !opts.labelSelector.Matches(labels.Set(itemLabels)) {
+		return normalize.Skip{Reason: skipReasonSelector}
+	}
+
+	return normalize.Skip{}
+}
+
+// joinLabelSelectors combines label selectors (all must match), ignoring
+// empty ones.
+func joinLabelSelectors(selectors ...string) string {
+	nonEmpty := make([]string, 0, len(selectors))
+
+	for _, s := range selectors {
+		if s = strings.TrimSpace(s); s != "" {
+			nonEmpty = append(nonEmpty, s)
+		}
+	}
+
+	return strings.Join(nonEmpty, ",")
+}
 
 func shouldProcessItem(item *unstructured.Unstructured, isNamespaced bool, opts *options) bool {
 	skip := itemSkip(item, isNamespaced, opts)

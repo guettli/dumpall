@@ -244,6 +244,7 @@ dumpall diff <local-dump-dir> [flags]
   -q, --quiet                        Suppress progress output (default true)
       --read-yaml-from string        Deprecated, use kubenorm diff. Read YAML from file/dir (source A) instead of connecting to cluster
       --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML: 'kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml'), to compare the values of SealedSecrets written by --sealed-secrets-cert. Needed with --dump-secrets (-s)
+  -l, --selector string              Only compare resources whose labels match this label selector, like kubectl get -l (e.g. 'app=web')
       --skip-name-glob string        Skip resources where metadata.name matches this glob
   -O, --skip-owned                   Skip resources with an owner reference (controlling or not)
       --strict                       Exit with an error if a resource type could not be listed from the cluster (missing RBAC, broken aggregated API, ...), after printing the diff

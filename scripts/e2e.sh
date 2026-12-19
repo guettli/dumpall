@@ -193,6 +193,24 @@ dumpall -o "$work/kind" --kind ConfigMap --namespaces dumpall-e2e
 other=$(find "$work/kind" -type f ! -name _dumpall_meta.yaml ! -path '*/ConfigMap/*')
 [ -z "$other" ] || fail "--kind ConfigMap dumped: $other"
 
+echo "--- --selector and the exclude label"
+kubectl create configmap labeled-web -n dumpall-e2e --from-literal=a=b >/dev/null
+kubectl label configmap labeled-web -n dumpall-e2e tier=web >/dev/null
+kubectl create configmap labeled-excluded -n dumpall-e2e --from-literal=a=b >/dev/null
+kubectl label configmap labeled-excluded -n dumpall-e2e tier=web dumpall.guettli.github.io/exclude=true >/dev/null
+dumpall -o "$work/selector" -n dumpall-e2e -l tier=web
+files=$(cd "$work/selector" && find . -type f ! -name _dumpall_meta.yaml | sort)
+[ "$files" = "./dumpall-e2e/ConfigMap/labeled-web.yaml" ] || fail "-l tier=web: want only labeled-web, got: $files"
+dumpall -o "$work/exclude-label" -n dumpall-e2e --kind ConfigMap
+[ -f "$work/exclude-label/dumpall-e2e/ConfigMap/labeled-web.yaml" ] || fail "exclude label: labeled-web missing"
+[ ! -e "$work/exclude-label/dumpall-e2e/ConfigMap/labeled-excluded.yaml" ] || fail "resource with the exclude label dumped"
+! dumpall -o "$work/bad-selector" -l 'tier in (' 2>/dev/null || fail "invalid --selector accepted"
+dumpall -o "$work/full-for-selector" -n dumpall-e2e --kind ConfigMap
+"$work/dumpall" diff -l tier=web -n dumpall-e2e "$work/full-for-selector" >"$work/selector-diff.out" 2>"$work/selector-diff.log" ||
+	{ cat "$work/selector-diff.out" "$work/selector-diff.log"; fail "diff -l against a full dump found differences"; }
+grep -q -- '--selector: labels do not match' "$work/selector-diff.log" || { cat "$work/selector-diff.log"; fail "diff -l: selector not in the skip summary"; }
+kubectl delete configmap labeled-web labeled-excluded -n dumpall-e2e >/dev/null
+
 echo "--- --kubeconfig and --context"
 # current-context points to a dead server, so only --context reaches the cluster.
 cat >"$work/multi-kubeconfig" <<-YAML
