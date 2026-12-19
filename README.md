@@ -341,6 +341,16 @@ To dump only specific namespaces, use `--namespaces` (or `-n`) with a comma-sepa
 
 To dump only resources whose `metadata.name` matches a regex, use `--name-regex` (or `-x`), for example `--name-regex '^kube-apiserver-.*'`.
 
+To dump only resources whose labels match a label selector, use `--selector` (or `-l`), like `kubectl get -l`, for example `-l 'app.kubernetes.io/part-of=shop,tier!=cache'`. The api-server filters, so other resources are not transferred. The selector applies to every kind, Namespaces and CRDs too: a `--backup` with `-l` lacks the unlabeled ones, so a restore with `dumpall render` may need them from elsewhere. `dumpall diff` has the same flag; it filters the local dump by the labels in its files, so select by labels the dump kept (the common config removes some, for example `argocd.argoproj.io/instance` and `helm.sh/chart`).
+
+To keep a single resource out of every dump (also out of `--backup`), label it `dumpall.guettli.github.io/exclude=true`, like `velero.io/exclude-from-backup` for Velero:
+
+```terminal
+kubectl label configmap scratch dumpall.guettli.github.io/exclude=true
+```
+
+The label excludes only the labeled resource: a labeled Namespace is not dumped, but the resources in it are (use `--exclude-namespaces` for that).
+
 To skip resources whose `metadata.name` matches a glob, use `--skip-name-glob`, for example `--skip-name-glob 'foo-*'` skips every resource whose name starts with `foo-`. The glob is anchored, so `foo-*` matches `foo-bar` but not `myfoo-bar`. For more selective skipping (by kind, group, or namespace too), use `skipResources` in the ignore config (see below).
 
 To skip resources that are created by a controller or operator (i.e. resources with an entry in
@@ -459,6 +469,7 @@ Flags:
       --sealed-secrets-cert string         With --dump-secrets (-s): write Secrets as SealedSecrets (https://github.com/bitnami-labs/sealed-secrets), sealed with this certificate (file or URL, like kubeseal --cert). 'kubectl apply' works directly, the controller creates the Secrets. Secrets created by a SealedSecret are skipped (the SealedSecret is their source). With --clean-out-dir, unchanged Secrets keep their sealed file
       --sealed-secrets-controller string   Like --sealed-secrets-cert, but fetch the certificate from the controller through the api-server (namespace/name, e.g. kube-system/sealed-secrets-controller)
       --secrets-as-stringdata              With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data (default true)
+  -l, --selector string                    Only dump resources whose labels match this label selector, like kubectl get -l (e.g. 'app=web,tier!=cache'). The api-server filters, so other resources are not transferred. Resources labeled dumpall.guettli.github.io/exclude=true are never dumped
       --skip-name-glob string              Skip resources where metadata.name matches this glob (e.g. 'foo-*' skips names starting with 'foo-')
   -O, --skip-owned                         Skip resources that have an owner reference, controlling or not (e.g., Pods owned by a ReplicaSet, RoleBindings of a Strimzi Kafka), or that Kubernetes autogenerates from other resources (e.g., aggregated ClusterRoles)
       --sops-age-recipient sops decrypt    With --dump-secrets (-s): encrypt the values of Secrets (data, stringData) with SOPS for these age recipients (age1..., comma-separated or repeated). sops decrypt reads the files. With --clean-out-dir, unchanged Secrets keep their encrypted file, so git shows only real changes
@@ -490,8 +501,9 @@ Skipped resources                          old  new
 dumpall does not fetch some resources from the api-server at all: the kinds
 that `--kind`, a `skipResources` rule for a whole kind or its built-in list
 (ReplicaSets, Leases, Events, ...) excludes, the Secrets without
-`--dump-secrets`, and the resources in the namespaces of
-`--exclude-namespaces` (field selector). The cluster side cannot count them,
+`--dump-secrets`, the resources in the namespaces of
+`--exclude-namespaces` (field selector), and the resources that do not match
+`--selector` (label selector). The cluster side cannot count them,
 so it shows `-` for those rows. On the dump side these filters run per
 resource, so they are counted there. EndpointSlices and Endpoints that
 Kubernetes generates (and leader election locks) are dropped from the dump
