@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -88,6 +89,21 @@ type dumpMeta struct {
 	// Backup: the dump was made with --backup (complete, Secrets
 	// encrypted), see dumpall render.
 	Backup bool `yaml:"backup,omitempty"`
+	// DumpallVersion: the version of dumpall that wrote the dump.
+	DumpallVersion string `yaml:"dumpallVersion,omitempty"`
+	// Context: the kubeconfig context, empty if the kubeconfig has none.
+	Context string `yaml:"context,omitempty"`
+	// ServerVersion: the Kubernetes version of the api-server, empty if
+	// the api-server did not tell.
+	ServerVersion string `yaml:"serverVersion,omitempty"`
+	// Flags: the flags that select or change what the dump contains, as
+	// given on the command line (see recordedFlags).
+	Flags map[string]string `yaml:"flags,omitempty"`
+	// ResourceCount: the number of resources written, nil for a dump of an
+	// older dumpall; Resources: per kind of the cluster resource (Kind.group,
+	// Kind for the core group; a Secret written as SealedSecret is a Secret).
+	ResourceCount *int           `yaml:"resourceCount,omitempty"`
+	Resources     map[string]int `yaml:"resources,omitempty"`
 }
 
 type options struct {
@@ -180,6 +196,13 @@ type options struct {
 	// kubeconfig holds --kubeconfig and --context. Nil means defaults
 	// ($KUBECONFIG or ~/.kube/config, current-context).
 	kubeconfig *kubeconfigOptions
+	// flags: the flags recorded in _dumpall_meta.yaml (see recordedFlags).
+	flags map[string]string
+	// metricsFile: --metrics-file, see withMetrics.
+	metricsFile string
+	// resourceCounts: the resources written per kind, for
+	// _dumpall_meta.yaml (see consumeProcessingEvents).
+	resourceCounts map[string]int
 }
 
 type resourceNameKey struct {
@@ -204,9 +227,11 @@ type gvrListJob struct {
 
 type processingEvent struct {
 	writtenFile string
-	logMessage  string
-	unlisted    *unlistedType
-	err         error
+	// kind of the written resource, see kindKey.
+	kind       string
+	logMessage string
+	unlisted   *unlistedType
+	err        error
 }
 
 type fileValue string
@@ -249,89 +274,93 @@ use kubenorm directly.`,
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			opts.readYamlFrom = strings.TrimSpace(opts.readYamlFrom)
+			return withMetrics(opts, func() error {
+				opts.readYamlFrom = strings.TrimSpace(opts.readYamlFrom)
 
-			opts.dir = strings.TrimSpace(opts.dir)
-			if opts.dir != "" {
+				opts.dir = strings.TrimSpace(opts.dir)
+				if opts.dir != "" {
+					if opts.readYamlFrom != "" {
+						return fmt.Errorf("--dir and --read-yaml-from are mutually exclusive")
+					}
+
+					opts.readYamlFrom = opts.dir
+				}
+
+				opts.fileName = strings.TrimSpace(opts.fileName)
+				if opts.fileName != "" {
+					if opts.readYamlFrom != "" {
+						return fmt.Errorf("--file-name (-f) and --read-yaml-from are mutually exclusive")
+					}
+
+					opts.readYamlFrom = opts.fileName
+				}
+
 				if opts.readYamlFrom != "" {
-					return fmt.Errorf("--dir and --read-yaml-from are mutually exclusive")
+					warnDeprecated("--read-yaml-from", "kubenorm norm")
 				}
 
-				opts.readYamlFrom = opts.dir
-			}
+				opts.readResourceNamesFrom = strings.TrimSpace(opts.readResourceNamesFrom)
 
-			opts.fileName = strings.TrimSpace(opts.fileName)
-			if opts.fileName != "" {
-				if opts.readYamlFrom != "" {
-					return fmt.Errorf("--file-name (-f) and --read-yaml-from are mutually exclusive")
-				}
-
-				opts.readYamlFrom = opts.fileName
-			}
-
-			if opts.readYamlFrom != "" {
-				warnDeprecated("--read-yaml-from", "kubenorm norm")
-			}
-
-			opts.readResourceNamesFrom = strings.TrimSpace(opts.readResourceNamesFrom)
-
-			err := applyBackupPreset(cmd, opts)
-			if err != nil {
-				return err
-			}
-
-			if cmd.Flags().Changed("secrets-as-stringdata") && opts.secretsAsStringData && !opts.dumpSecrets {
-				return errors.New("--secrets-as-stringdata requires --dump-secrets (-s)")
-			}
-
-			err = finalizeOpts(opts)
-			if err != nil {
-				return err
-			}
-
-			if cmd.Flags().Changed("remove-out-dir") {
-				fmt.Fprintln(deprecationOut, "Warning: --remove-out-dir (-r) is deprecated and will be removed. Use --clean-out-dir.")
-			}
-
-			// `--sops-age-recipient "$UNSET"` must not silently write plaintext.
-			if cmd.Flags().Changed("sops-age-recipient") &&
-				(len(opts.sopsRecipients) == 0 || slices.ContainsFunc(opts.sopsRecipients, func(r string) bool { return strings.TrimSpace(r) == "" })) {
-				return errors.New("--sops-age-recipient: empty recipient")
-			}
-
-			if len(opts.sopsRecipients) > 0 {
-				if !opts.dumpSecrets {
-					return errors.New("--sops-age-recipient requires --dump-secrets (-s)")
-				}
-
-				// Fail on a bad recipient before talking to the api-server.
-				_, err := encryptSecret([]byte("check: recipients\n"), opts.sopsRecipients)
-				if err != nil {
-					return fmt.Errorf("--sops-age-recipient: %w", err)
-				}
-			}
-
-			err = setupSealing(cmd, opts)
-			if err != nil {
-				return err
-			}
-
-			if opts.backup && len(opts.sopsRecipients) == 0 && opts.sealer == nil {
-				return errors.New("--backup: the Secrets must be encrypted, use --sops-age-recipient or --sealed-secrets-cert/--sealed-secrets-controller")
-			}
-
-			if opts.cleanOutDir {
-				err := cleanOutDir(opts)
+				err := applyBackupPreset(cmd, opts)
 				if err != nil {
 					return err
 				}
-			}
 
-			if opts.dumpSecrets && len(opts.sopsRecipients) == 0 && opts.sealer == nil {
-				warnIfInGitWorktree(opts.outputDir)
-			}
+				if cmd.Flags().Changed("secrets-as-stringdata") && opts.secretsAsStringData && !opts.dumpSecrets {
+					return errors.New("--secrets-as-stringdata requires --dump-secrets (-s)")
+				}
 
-			return runDump(opts)
+				err = finalizeOpts(opts)
+				if err != nil {
+					return err
+				}
+
+				opts.flags = recordedFlags(cmd.Flags())
+
+				if cmd.Flags().Changed("remove-out-dir") {
+					fmt.Fprintln(deprecationOut, "Warning: --remove-out-dir (-r) is deprecated and will be removed. Use --clean-out-dir.")
+				}
+
+				// `--sops-age-recipient "$UNSET"` must not silently write plaintext.
+				if cmd.Flags().Changed("sops-age-recipient") &&
+					(len(opts.sopsRecipients) == 0 || slices.ContainsFunc(opts.sopsRecipients, func(r string) bool { return strings.TrimSpace(r) == "" })) {
+					return errors.New("--sops-age-recipient: empty recipient")
+				}
+
+				if len(opts.sopsRecipients) > 0 {
+					if !opts.dumpSecrets {
+						return errors.New("--sops-age-recipient requires --dump-secrets (-s)")
+					}
+
+					// Fail on a bad recipient before talking to the api-server.
+					_, err := encryptSecret([]byte("check: recipients\n"), opts.sopsRecipients)
+					if err != nil {
+						return fmt.Errorf("--sops-age-recipient: %w", err)
+					}
+				}
+
+				err = setupSealing(cmd, opts)
+				if err != nil {
+					return err
+				}
+
+				if opts.backup && len(opts.sopsRecipients) == 0 && opts.sealer == nil {
+					return errors.New("--backup: the Secrets must be encrypted, use --sops-age-recipient or --sealed-secrets-cert/--sealed-secrets-controller")
+				}
+
+				if opts.cleanOutDir {
+					err := cleanOutDir(opts)
+					if err != nil {
+						return err
+					}
+				}
+
+				if opts.dumpSecrets && len(opts.sopsRecipients) == 0 && opts.sealer == nil {
+					warnIfInGitWorktree(opts.outputDir)
+				}
+
+				return runDump(opts)
+			})
 		},
 	}
 
@@ -360,6 +389,7 @@ use kubenorm directly.`,
 	rootCmd.Flags().StringVar(&opts.excludeNamespacesCSV, "exclude-namespaces", "", "Comma-separated list of namespace globs to fully exclude (e.g. 'foo-*,test-*'). Drops the Namespace object plus all resources inside; uses fieldSelector to skip those namespaces api-server-side")
 	rootCmd.Flags().Var((*pathValue)(&opts.readYamlFrom), "read-yaml-from", "Deprecated, use kubenorm norm. Read YAML manifests from a file or directory instead of connecting to the api-server.")
 	rootCmd.Flags().Var((*pathValue)(&opts.readResourceNamesFrom), "read-resource-names-from", "Read resource identifiers (kind/namespace/name) from a YAML file or directory and dump only those resources. Useful to dump a specific subset of cluster resources from the api-server.")
+	rootCmd.Flags().StringVar(&opts.metricsFile, "metrics-file", "", "Write the outcome of the run (success, duration, resources per kind) to this file in the Prometheus text format, for the textfile collector of the node-exporter (name it *.prom). Written also when the run fails. Must be outside the out-dir")
 	rootCmd.Flags().StringVar(&opts.comment, "comment", "", "Additional comment line to add at the top of each output YAML file")
 	rootCmd.Flags().StringVarP(&opts.fileName, "file-name", "f", "", "Alias for --read-yaml-from (hidden)")
 	rootCmd.Flags().StringVar(&opts.dir, "dir", "", "Alias for --read-yaml-from (hidden)")
@@ -579,6 +609,21 @@ func kubeClientConfig(kc *kubeconfigOptions) clientcmd.ClientConfig { //nolint:i
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, configOverrides)
 }
 
+// contextName is the kubeconfig context dumpall reads from: --context or
+// the current-context; empty if there is none.
+func contextName(kc *kubeconfigOptions) string {
+	if kc != nil && kc.context != "" {
+		return kc.context
+	}
+
+	raw, err := kubeClientConfig(kc).RawConfig()
+	if err != nil {
+		return ""
+	}
+
+	return raw.CurrentContext
+}
+
 // announceContext prints the context and api-server dumpall reads from.
 func announceContext(contextName string, kubeconfig clientcmd.ClientConfig, host string) {
 	if contextName == "" {
@@ -671,11 +716,24 @@ func runDump(opts *options) error {
 		return fmt.Errorf("failed to create output directory: %w", err)
 	}
 
+	serverVersion := ""
+
+	info, err := discoveryClient.ServerVersion()
+	if err == nil {
+		serverVersion = info.GitVersion
+	}
+
 	err = writeDumpMeta(opts.outputDir, dumpMeta{
 		ClusterHost:       config.Host,
 		SealedSecretsCert: sealedCert,
 		Unlisted:          unlistedNames(opts.unlisted),
 		Backup:            opts.backup,
+		DumpallVersion:    getBuildVersion(),
+		Context:           contextName(opts.kubeconfig),
+		ServerVersion:     serverVersion,
+		Flags:             opts.flags,
+		ResourceCount:     new(sumCounts(opts.resourceCounts)),
+		Resources:         opts.resourceCounts,
 	})
 	if err != nil {
 		return err
@@ -1993,6 +2051,10 @@ func startWriteWorkers(opts *options) (chan resourceWriteJob, chan processingEve
 			}()
 
 			for job := range writeJobs {
+				// Before processUnstructured, which may change the object
+				// (normalization, sealing).
+				kind := kindKey(job.item)
+
 				filePath, err := processUnstructured(job.item, job.isNamespaced, opts)
 				if err != nil {
 					events <- processingEvent{
@@ -2004,6 +2066,7 @@ func startWriteWorkers(opts *options) (chan resourceWriteJob, chan processingEve
 
 				events <- processingEvent{
 					writtenFile: filePath,
+					kind:        kind,
 				}
 			}
 		}()
@@ -2059,6 +2122,12 @@ func consumeProcessingEvents(events <-chan processingEvent, opts *options) (int6
 			fmt.Println(event.logMessage)
 		case event.writtenFile != "":
 			fileCount++
+
+			if opts.resourceCounts == nil {
+				opts.resourceCounts = map[string]int{}
+			}
+
+			opts.resourceCounts[event.kind]++
 
 			if !opts.quiet {
 				fmt.Printf("Written: %s\n", event.writtenFile)
@@ -2395,6 +2464,75 @@ func writeDumpMeta(outputDir string, m dumpMeta) error {
 	}
 
 	return nil
+}
+
+// unrecordedFlags do not change what a dump contains (or are recorded in
+// their own field, like the context), so _dumpall_meta.yaml leaves them out.
+// --kubeconfig is a local path.
+var unrecordedFlags = []string{"out-dir", "quiet", "clean-out-dir", "remove-out-dir", "kubeconfig", "context", "metrics-file"}
+
+// pathFlags take a local path or a URL: _dumpall_meta.yaml records only the
+// file name or the host, so a dump in git shows no home directory or
+// credentials of a URL. (--read-yaml-from writes no _dumpall_meta.yaml.)
+var pathFlags = []string{"ignore-config", "read-resource-names-from", "sealed-secrets-cert"}
+
+// recordedFlags returns the flags given on the command line, for
+// _dumpall_meta.yaml: a dump tells how it was made.
+func recordedFlags(flags *pflag.FlagSet) map[string]string {
+	recorded := map[string]string{}
+
+	flags.Visit(func(f *pflag.Flag) {
+		if slices.Contains(unrecordedFlags, f.Name) {
+			return
+		}
+
+		value := f.Value.String()
+		if sv, ok := f.Value.(pflag.SliceValue); ok {
+			value = strings.Join(sv.GetSlice(), ",")
+		}
+
+		if slices.Contains(pathFlags, f.Name) {
+			value = redactPath(value)
+		}
+
+		recorded[f.Name] = value
+	})
+
+	if len(recorded) == 0 {
+		return nil
+	}
+
+	return recorded
+}
+
+// redactPath shortens a local path to its file name and a URL to its host.
+func redactPath(value string) string {
+	u, err := url.Parse(value)
+	if err == nil && u.Scheme != "" && u.Host != "" {
+		return u.Scheme + "://" + u.Hostname() + "/..."
+	}
+
+	return filepath.Base(value)
+}
+
+// kindKey names the kind of item for the counts of _dumpall_meta.yaml:
+// Kind.group like kubectl, Kind for the core group.
+func kindKey(item *unstructured.Unstructured) string {
+	gk := item.GroupVersionKind().GroupKind()
+	if gk.Group == "" {
+		return gk.Kind
+	}
+
+	return gk.Kind + "." + gk.Group
+}
+
+func sumCounts(counts map[string]int) int {
+	total := 0
+	for _, n := range counts {
+		total += n
+	}
+
+	return total
 }
 
 func readDumpMeta(dumpDir string) (dumpMeta, error) {

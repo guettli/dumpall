@@ -176,6 +176,26 @@ echo "--- --namespaces and --name-regex"
 dumpall -o "$work/filtered" --namespaces dumpall-e2e --name-regex '^app-config$'
 count=$(find "$work/filtered" -type f ! -name _dumpall_meta.yaml | wc -l)
 [ "$count" = 1 ] || { find "$work/filtered" -type f; fail "want 1 file, got $count"; }
+meta=$work/filtered/_dumpall_meta.yaml
+grep -q '^resourceCount: 1$' "$meta" || { cat "$meta"; fail "resourceCount not in _dumpall_meta.yaml"; }
+grep -q '^    ConfigMap: 1$' "$meta" || { cat "$meta"; fail "counts per kind not in _dumpall_meta.yaml"; }
+grep -q '^serverVersion: v1\.' "$meta" || { cat "$meta"; fail "serverVersion not in _dumpall_meta.yaml"; }
+grep -q '^context: e2e$' "$meta" || { cat "$meta"; fail "context not in _dumpall_meta.yaml"; }
+grep -q '^    name-regex: \^app-config\$$' "$meta" || { cat "$meta"; fail "flags not in _dumpall_meta.yaml"; }
+! grep -q '^    \(quiet\|out-dir\):' "$meta" || { cat "$meta"; fail "flags that do not change the dump recorded"; }
+
+echo "--- --metrics-file"
+prom=$work/metrics/dumpall.prom
+mkdir -p "$work/metrics"
+dumpall -o "$work/metrics-dump" -n dumpall-e2e --kind ConfigMap --metrics-file "$prom"
+grep -q '^dumpall_last_run_success{out_dir=".*",context="e2e"} 1$' "$prom" || { cat "$prom"; fail "--metrics-file: success missing"; }
+grep -q '^dumpall_resources{.*,kind="ConfigMap"} [1-9]' "$prom" || { cat "$prom"; fail "--metrics-file: counts per kind missing"; }
+last_success=$(grep '^dumpall_last_success_timestamp_seconds' "$prom")
+! dumpall -o "$work/metrics-dump" --metrics-file "$prom" 2>/dev/null || fail "test setup: dump into an existing dir succeeded"
+grep -q '^dumpall_last_run_success{.*} 0$' "$prom" || { cat "$prom"; fail "--metrics-file: failed run not recorded"; }
+grep -qxF "$last_success" "$prom" || { cat "$prom"; fail "--metrics-file: last success not kept after a failed run"; }
+! dumpall -o "$work/metrics-in-out" --metrics-file "$work/metrics-in-out/dumpall.prom" 2>/dev/null || fail "--metrics-file in the out-dir accepted"
+[ ! -e "$work/metrics-in-out" ] || fail "--metrics-file in the out-dir: dump written"
 
 echo "--- --exclude-namespaces"
 dumpall -o "$work/excluded" --exclude-namespaces 'dumpall-*' >"$work/excluded.log" 2>&1

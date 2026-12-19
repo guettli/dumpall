@@ -460,6 +460,7 @@ Flags:
       --ignore-config-use-common[=true|false]   Use the embedded common ignore config
       --kind string                             Comma-separated list of kind globs to dump (e.g. 'ConfigMap,Secret,Cluster*')
       --kubeconfig string                       Path to the kubeconfig file (default: $KUBECONFIG or ~/.kube/config)
+      --metrics-file string                     Write the outcome of the run (success, duration, resources per kind) to this file in the Prometheus text format, for the textfile collector of the node-exporter (name it *.prom). Written also when the run fails. Must be outside the out-dir
   -x, --name-regex string                       Only dump resources where metadata.name matches this regex
   -n, --namespaces string                       Comma-separated list of namespaces (or globs) to dump; _cluster selects cluster-scoped resources
   -o, --out-dir dir                             Output directory (must not exist) (default out)
@@ -516,6 +517,66 @@ label value `enabled: true` in a hand-edited dump is an error (quote it).
 dumpall itself always writes such values quoted.
 
 `--no-skip-summary` hides the summary.
+
+## Dump metadata
+
+Every dump from the api-server has a `_dumpall_meta.yaml` that tells how it was
+made, so a dump found months later is self-describing:
+
+```yaml
+dumpedAt: 2026-12-19T10:00:00Z
+clusterHost: https://10.0.0.1:6443
+unlisted:               # types that could not be listed, see --strict
+    - deployments.apps
+dumpallVersion: v0.70.0
+context: prod
+serverVersion: v1.34.2
+flags:                  # the flags given, except -o, -q, --clean-out-dir, --kubeconfig and --context
+    namespaces: shop
+    skip-owned: "true"
+    ignore-config: rules.yaml   # paths: only the file name; URLs: only the host
+resourceCount: 42
+resources:              # per kind (Kind.group, Kind for the core group)
+    ConfigMap: 7
+    Deployment.apps: 3
+```
+
+## Monitoring scheduled dumps
+
+With `--metrics-file` dumpall writes the outcome of each run in the Prometheus
+text format, for the textfile collector of the node-exporter (name the file
+`*.prom`, outside the out-dir). It is written also when the run fails (invalid
+flag values, `--strict`, api-server unreachable):
+
+```text
+dumpall_last_run_timestamp_seconds{out_dir="/srv/dump/prod",context="prod"} 1766138400
+dumpall_last_run_success{out_dir="/srv/dump/prod",context="prod"} 1
+dumpall_last_run_duration_seconds{out_dir="/srv/dump/prod",context="prod"} 4.2
+dumpall_last_success_timestamp_seconds{out_dir="/srv/dump/prod",context="prod"} 1766138400
+dumpall_resources_written{out_dir="/srv/dump/prod",context="prod"} 812
+dumpall_unlisted_types{out_dir="/srv/dump/prod",context="prod"} 0
+dumpall_resources{out_dir="/srv/dump/prod",context="prod",kind="Deployment.apps"} 31
+```
+
+(`# HELP` and `# TYPE` lines left out.) `out_dir` is the absolute path of the
+out-dir: use a stable one, not one with a date in it. A failed run keeps
+`dumpall_last_success_timestamp_seconds` of the previous file (same `out_dir`
+and `context`; `0` if no run succeeded yet) and leaves out the counts.
+
+Some failures write no file: unknown flags or arguments (cobra rejects them
+before dumpall runs), a killed process (CronJob deadline). Alert on staleness
+too, not only on failure:
+
+```yaml
+- alert: DumpallFailed
+  expr: dumpall_last_run_success == 0
+  for: 1h
+- alert: DumpallStale
+  expr: time() - dumpall_last_success_timestamp_seconds > 2 * 86400
+- alert: DumpallMissing
+  expr: absent(dumpall_last_run_timestamp_seconds)
+  for: 1h
+```
 
 ## See Changes
 
