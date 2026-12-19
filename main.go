@@ -714,7 +714,7 @@ type diffOpts struct {
 
 const (
 	selectorHelp      = "Only dump resources whose labels match this label selector, like kubectl get -l (e.g. 'app=web,tier!=cache'). The api-server filters, so other resources are not transferred. Resources labeled " + excludeLabel + "=true are never dumped"
-	diffSelectorHelp  = "Only compare resources whose labels match this label selector, like kubectl get -l (e.g. 'app=web')"
+	diffSelectorHelp  = "Only compare resources whose labels match this label selector, like kubectl get -l (e.g. 'app=web'). The local dump is filtered by the labels in its files: select by labels the dump kept (the common config removes some, e.g. argocd.argoproj.io/instance, helm.sh/chart)"
 	noSkipSummaryHelp = "Do not write the summary of skipped resources to stderr"
 	diffStrictHelp    = "Exit with an error if a resource type could not be listed from the cluster (missing RBAC, broken aggregated API, ...), after printing the diff"
 	allowUnlistedHelp = "With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP"
@@ -726,7 +726,7 @@ func buildDiffCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:          "diff <local-dump-dir>",
 		Short:        "Diff the current cluster state against a local dump",
-		Long:         "Diff the current cluster state against a local dump directory.\nBoth sides are normalized before comparing (common ignore config applied by default).\nIf filters dropped resources, a summary on stderr counts them per reason and kind,\nfor the old side (the local dump) and the new side (the cluster).\nThe cluster side shows \"-\" for resources dumpall does not list there\n(--kind, --exclude-namespaces, Secrets without --dump-secrets, skip rules of whole kinds).",
+		Long:         "Diff the current cluster state against a local dump directory.\nBoth sides are normalized before comparing (common ignore config applied by default).\nIf filters dropped resources, a summary on stderr counts them per reason and kind,\nfor the old side (the local dump) and the new side (the cluster).\nThe cluster side shows \"-\" for resources dumpall does not list there\n(--kind, --exclude-namespaces, --selector, Secrets without --dump-secrets, skip rules of whole kinds).",
 		SilenceUsage: true,
 		Args:         cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
@@ -1241,15 +1241,16 @@ func readYAMLFrom(path string, opts *options) error {
 		return fmt.Errorf("--read-yaml-from: %w", err)
 	}
 
+	// --namespaces is checked against all resources read, before any
+	// filter: a namespace whose resources were all dropped (--selector,
+	// Secrets) is no misspelled namespace.
+	unfiltered := slices.Clone(resources)
+
 	// Before Process: the common ignore config drops ownerReferences.
 	resources = slices.DeleteFunc(resources, func(r normalize.Resource) bool {
 		u := r.Unstructured()
 
 		switch {
-		case opts.skipSealedSecretOwned && createdBySealedSecret(u, opts.sealedSecretNames):
-			skip := normalize.Skip{Reason: skipReasonSealedSecret}
-			opts.countSkip(skip, u)
-			opts.countUnlisted(skip, u, r.Namespaced())
 		case opts.clusterSide != nil && generatedByKubernetes(u):
 			// The cluster side never writes them: drop them here too, so they
 			// are no "deleted" difference.
@@ -1261,8 +1262,13 @@ func readYAMLFrom(path string, opts *options) error {
 			}
 		case labelSkip(u, opts).Reason != "":
 			// Before Process: the ignore config may remove labels the
-			// api-server side selected by.
+			// api-server side selected by. In the order of the api-server
+			// side (enqueueGVRItems): labels before SealedSecrets.
 			skip := labelSkip(u, opts)
+			opts.countSkip(skip, u)
+			opts.countUnlisted(skip, u, r.Namespaced())
+		case opts.skipSealedSecretOwned && createdBySealedSecret(u, opts.sealedSecretNames):
+			skip := normalize.Skip{Reason: skipReasonSealedSecret}
 			opts.countSkip(skip, u)
 			opts.countUnlisted(skip, u, r.Namespaced())
 		case opts.skipSecrets && u.GetKind() == kindSecret && u.GetAPIVersion() == "v1":
@@ -1300,7 +1306,7 @@ func readYAMLFrom(path string, opts *options) error {
 	// A dump from the api-server checks --namespaces against the cluster
 	// (validateNamespaceFilter); a dump read from files warns about
 	// entries that match nothing, for example a misspelled namespace.
-	opts.unmatchedNamespaces = normOpts.UnmatchedNamespaces(input)
+	opts.unmatchedNamespaces = normOpts.UnmatchedNamespaces(unfiltered)
 	if !opts.deferNamespaceWarning {
 		warnUnmatchedNamespaces(opts.unmatchedNamespaces)
 	}
@@ -2306,12 +2312,14 @@ const excludeLabel = "dumpall.guettli.github.io/exclude"
 func labelSkip(item *unstructured.Unstructured, opts *options) normalize.Skip {
 	itemLabels := item.GetLabels()
 
-	if itemLabels[excludeLabel] == "true" {
-		return normalize.Skip{Reason: skipReasonExcludeLabel}
-	}
-
+	// The selector first: the api-server never returns what it drops, so
+	// both diff sides must file such a resource under the selector.
 	if opts.labelSelector != nil && !opts.labelSelector.Matches(labels.Set(itemLabels)) {
 		return normalize.Skip{Reason: skipReasonSelector}
+	}
+
+	if itemLabels[excludeLabel] == "true" {
+		return normalize.Skip{Reason: skipReasonExcludeLabel}
 	}
 
 	return normalize.Skip{}

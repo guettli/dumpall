@@ -1814,3 +1814,43 @@ func TestCountsSkip_SelectorNotCountedOnClusterSide(t *testing.T) {
 		t.Fatal("the api-server side lists resources with the exclude label, it counts them")
 	}
 }
+
+func TestLabelSkip_SelectorBeforeExcludeLabel(t *testing.T) {
+	t.Parallel()
+
+	// The api-server never returns a resource the selector drops, so both
+	// diff sides must file it under the selector, not the exclude label.
+	opts := finalizedOpts(t, &options{selector: "tier=web"})
+	u := &unstructured.Unstructured{}
+	u.SetLabels(map[string]string{"tier": "db", excludeLabel: "true"})
+
+	if got := labelSkip(u, opts).Reason; got != skipReasonSelector {
+		t.Fatalf("got %q, want %q", got, skipReasonSelector)
+	}
+}
+
+func TestReadYAMLFrom_NamespaceWarningIgnoresLabelFilter(t *testing.T) {
+	t.Parallel()
+
+	inputDir := t.TempDir()
+	input := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: demo\n  labels: {tier: db}\n"
+
+	err := os.WriteFile(filepath.Join(inputDir, "all.yaml"), []byte(input), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := finalizedOpts(t, &options{
+		outputDir: filepath.Join(t.TempDir(), "out"), quiet: true,
+		namespacesCSV: "demo", selector: "tier=web", deferNamespaceWarning: true,
+	})
+
+	err = readYAMLFrom(inputDir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(opts.unmatchedNamespaces) != 0 {
+		t.Fatalf("demo has a resource (dropped by --selector), want no unmatched namespace, got %v", opts.unmatchedNamespaces)
+	}
+}

@@ -209,6 +209,11 @@ dumpall -o "$work/full-for-selector" -n dumpall-e2e --kind ConfigMap
 "$work/dumpall" diff -l tier=web -n dumpall-e2e "$work/full-for-selector" >"$work/selector-diff.out" 2>"$work/selector-diff.log" ||
 	{ cat "$work/selector-diff.out" "$work/selector-diff.log"; fail "diff -l against a full dump found differences"; }
 grep -q -- '--selector: labels do not match' "$work/selector-diff.log" || { cat "$work/selector-diff.log"; fail "diff -l: selector not in the skip summary"; }
+# A dump that holds a resource with the exclude label (an older dumpall,
+# or labeled by hand): no "deleted from cluster" difference.
+kubectl get configmap labeled-excluded -n dumpall-e2e -o yaml >"$work/full-for-selector/dumpall-e2e/ConfigMap/labeled-excluded.yaml"
+"$work/dumpall" diff -n dumpall-e2e --kind ConfigMap "$work/full-for-selector" >"$work/exclude-diff.out" 2>"$work/exclude-diff.log" ||
+	{ cat "$work/exclude-diff.out" "$work/exclude-diff.log"; fail "diff: a resource with the exclude label shown as difference"; }
 kubectl delete configmap labeled-web labeled-excluded -n dumpall-e2e >/dev/null
 
 echo "--- --kubeconfig and --context"
@@ -257,6 +262,10 @@ done
 dumpall -o "$work/slices" --namespaces dumpall-e2e --kind EndpointSlice
 [ -f "$work/slices/dumpall-e2e/discovery.k8s.io_EndpointSlice/manual.yaml" ] || fail "hand-written EndpointSlice missing"
 [ ! -e "$work/slices/dumpall-e2e/discovery.k8s.io_EndpointSlice/generated.yaml" ] || fail "generated EndpointSlice dumped"
+# --selector is joined with the built-in selector of EndpointSlices.
+dumpall -o "$work/slices-l" --namespaces dumpall-e2e --kind EndpointSlice -l kubernetes.io/service-name
+[ -f "$work/slices-l/dumpall-e2e/discovery.k8s.io_EndpointSlice/manual.yaml" ] || fail "-l: hand-written EndpointSlice missing"
+[ ! -e "$work/slices-l/dumpall-e2e/discovery.k8s.io_EndpointSlice/generated.yaml" ] || fail "-l: generated EndpointSlice dumped"
 kubectl get endpointslice -n default kubernetes >/dev/null || fail "test setup: api-server created no EndpointSlice default/kubernetes"
 dumpall -o "$work/slices-default" --namespaces default --kind EndpointSlice
 [ ! -e "$work/slices-default/default/discovery.k8s.io_EndpointSlice/kubernetes.yaml" ] || fail "EndpointSlice default/kubernetes (api-server) dumped"
