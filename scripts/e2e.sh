@@ -354,6 +354,84 @@ echo "--- quantities in custom resources are canonical (CRDs of the cluster)"
 dumpall -o "$work/cr" --namespaces dumpall-e2e --kind Widget
 grep -q 'size: 2Gi' "$work/cr/dumpall-e2e/example.com_Widget/w.yaml" || fail "CR quantity from the api-server not canonical"
 
+echo "--- --include-related: cluster-scoped resources the namespace needs"
+kubectl apply -f - >/dev/null <<-YAML
+	apiVersion: rbac.authorization.k8s.io/v1
+	kind: ClusterRole
+	metadata: {name: e2e-reader}
+	rules: [{apiGroups: [""], resources: [configmaps], verbs: [get]}]
+	---
+	apiVersion: rbac.authorization.k8s.io/v1
+	kind: ClusterRole
+	metadata: {name: e2e-operator}
+	rules: [{apiGroups: [""], resources: [pods], verbs: [list]}]
+	---
+	apiVersion: rbac.authorization.k8s.io/v1
+	kind: RoleBinding
+	metadata: {name: e2e-reader, namespace: dumpall-e2e}
+	roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: e2e-reader}
+	subjects: [{kind: ServiceAccount, name: default, namespace: dumpall-e2e}]
+	---
+	apiVersion: v1
+	kind: ServiceAccount
+	metadata: {name: e2e-operator, namespace: dumpall-e2e}
+	---
+	apiVersion: rbac.authorization.k8s.io/v1
+	kind: ClusterRoleBinding
+	metadata: {name: e2e-operator}
+	roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: e2e-operator}
+	subjects: [{kind: ServiceAccount, name: e2e-operator, namespace: dumpall-e2e}]
+	---
+	apiVersion: storage.k8s.io/v1
+	kind: StorageClass
+	metadata: {name: e2e-fast}
+	provisioner: example.com/none
+	---
+	apiVersion: v1
+	kind: PersistentVolumeClaim
+	metadata: {name: e2e-data, namespace: dumpall-e2e}
+	spec: {storageClassName: e2e-fast, accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
+	---
+	apiVersion: scheduling.k8s.io/v1
+	kind: PriorityClass
+	metadata: {name: e2e-high}
+	value: 1000
+	---
+	apiVersion: batch/v1
+	kind: CronJob
+	metadata: {name: e2e-prio, namespace: dumpall-e2e}
+	spec:
+	  schedule: "0 0 1 1 *"
+	  jobTemplate: {spec: {template: {spec: {priorityClassName: e2e-high, restartPolicy: Never, containers: [{name: c, image: busybox}]}}}}
+YAML
+dumpall -o "$work/no-related" -n dumpall-e2e
+[ ! -e "$work/no-related/_cluster/apiextensions.k8s.io_CustomResourceDefinition" ] || fail "-n without --include-related dumped CRDs"
+dumpall -o "$work/related" -n dumpall-e2e --include-related
+for f in apiextensions.k8s.io_CustomResourceDefinition/widgets.example.com rbac.authorization.k8s.io_ClusterRole/e2e-reader \
+	rbac.authorization.k8s.io_ClusterRole/e2e-operator rbac.authorization.k8s.io_ClusterRoleBinding/e2e-operator \
+	storage.k8s.io_StorageClass/e2e-fast scheduling.k8s.io_PriorityClass/e2e-high Namespace/dumpall-e2e; do
+	[ -f "$work/related/_cluster/$f.yaml" ] || { find "$work/related/_cluster" -type f; fail "--include-related: _cluster/$f.yaml missing"; }
+done
+other=$(find "$work/related/_cluster" -type f -name '*.yaml' | grep -v -e e2e -e widgets.example.com || true)
+[ -z "$other" ] || fail "--include-related dumped unrelated resources: $other"
+grep -q '^    CustomResourceDefinition.apiextensions.k8s.io: 1$' "$work/related/_dumpall_meta.yaml" ||
+	{ cat "$work/related/_dumpall_meta.yaml"; fail "--include-related: related resources not counted"; }
+# Without a selection filter everything is dumped already: no collision.
+dumpall -o "$work/related-all" --include-related
+kubectl label clusterrole e2e-reader dumpall.guettli.github.io/exclude=true >/dev/null
+dumpall -o "$work/related-excluded" -n dumpall-e2e --include-related
+[ ! -e "$work/related-excluded/_cluster/rbac.authorization.k8s.io_ClusterRole/e2e-reader.yaml" ] || fail "--include-related ignored the exclude label"
+kubectl delete cronjob e2e-prio -n dumpall-e2e >/dev/null
+# No controller removes the kubernetes.io/pvc-protection finalizer.
+kubectl patch pvc e2e-data -n dumpall-e2e --type merge -p '{"metadata":{"finalizers":null}}' >/dev/null
+kubectl delete pvc e2e-data -n dumpall-e2e --wait=false >/dev/null
+kubectl delete rolebinding e2e-reader -n dumpall-e2e >/dev/null
+kubectl delete serviceaccount e2e-operator -n dumpall-e2e >/dev/null
+kubectl delete clusterrolebinding e2e-operator >/dev/null
+kubectl delete clusterrole e2e-reader e2e-operator >/dev/null
+kubectl delete storageclass e2e-fast >/dev/null
+kubectl delete priorityclass e2e-high >/dev/null
+
 echo "--- --read-yaml-from is normalized like kubenorm norm (CRD quantities)"
 dumpall -o "$work/files" --ignore-config-use-common --read-yaml-from "$repo/scripts/testdata/files"
 grep -q 'size: 2Gi' "$work/files/dumpall-e2e/example.com_Widget/w.yaml" || fail "CRD quantity not canonical"

@@ -51,6 +51,8 @@ const (
 	appsV1 = "apps/v1"
 
 	fieldMetadata = "metadata"
+	fieldSpec     = "spec"
+	groupRBAC     = "rbac.authorization.k8s.io"
 )
 
 var toSkip = map[string][]string{
@@ -200,6 +202,10 @@ type options struct {
 	flags map[string]string
 	// metricsFile: --metrics-file, see withMetrics.
 	metricsFile string
+	// includeRelated: --include-related; related collects the references
+	// of the written resources while dumping (see writeRelated).
+	includeRelated bool
+	related        *relatedRefs
 	// resourceCounts: the resources written per kind, for
 	// _dumpall_meta.yaml (see consumeProcessingEvents).
 	resourceCounts map[string]int
@@ -297,6 +303,10 @@ use kubenorm directly.`,
 
 				if opts.readYamlFrom != "" {
 					warnDeprecated("--read-yaml-from", "kubenorm norm")
+
+					if opts.includeRelated {
+						return errors.New("--include-related reads from the api-server, it does not work with --read-yaml-from")
+					}
 				}
 
 				opts.readResourceNamesFrom = strings.TrimSpace(opts.readResourceNamesFrom)
@@ -386,6 +396,7 @@ use kubenorm directly.`,
 	rootCmd.Flags().StringVarP(&opts.nameRegex, "name-regex", "x", "", "Only dump resources where metadata.name matches this regex")
 	rootCmd.Flags().StringVar(&opts.skipNameGlob, "skip-name-glob", "", "Skip resources where metadata.name matches this glob (e.g. 'foo-*' skips names starting with 'foo-')")
 	rootCmd.Flags().StringVarP(&opts.selector, "selector", "l", "", selectorHelp)
+	rootCmd.Flags().BoolVar(&opts.includeRelated, "include-related", false, "Also dump the cluster-scoped resources the dumped resources need, although --namespaces, --kind, --name-regex or --selector do not select them: the CRDs of custom resources, the ClusterRoleBindings of their ServiceAccounts and the ClusterRoles of those and of RoleBindings, the StorageClasses and PersistentVolumes of PVCs, IngressClasses, PriorityClasses, RuntimeClasses, and the webhook configurations and APIServices backed by their Services. The exclude label, the ignore config and --skip-owned still apply")
 	rootCmd.Flags().StringVar(&opts.excludeNamespacesCSV, "exclude-namespaces", "", "Comma-separated list of namespace globs to fully exclude (e.g. 'foo-*,test-*'). Drops the Namespace object plus all resources inside; uses fieldSelector to skip those namespaces api-server-side")
 	rootCmd.Flags().Var((*pathValue)(&opts.readYamlFrom), "read-yaml-from", "Deprecated, use kubenorm norm. Read YAML manifests from a file or directory instead of connecting to the api-server.")
 	rootCmd.Flags().Var((*pathValue)(&opts.readResourceNamesFrom), "read-resource-names-from", "Read resource identifiers (kind/namespace/name) from a YAML file or directory and dump only those resources. Useful to dump a specific subset of cluster resources from the api-server.")
@@ -1625,6 +1636,10 @@ func readFromAPIServer(client dynamic.Interface, resourceList []*meta.APIResourc
 		return resourceList[i].GroupVersion < resourceList[j].GroupVersion
 	})
 
+	if opts.includeRelated {
+		opts.related = newRelatedRefs()
+	}
+
 	gvrJobs := make([]gvrListJob, 0)
 	listed := &kindSet{}
 	opts.listedKinds = listed
@@ -1702,7 +1717,12 @@ func readFromAPIServer(client dynamic.Interface, resourceList []*meta.APIResourc
 
 	closeEventsWhenDone(producerDone, listerWorkerCount, writerDone, writerCount, writeJobs, events)
 
-	return finalizeProcessing(events, opts)
+	err = finalizeProcessing(events, opts)
+	if err != nil || !opts.includeRelated {
+		return err
+	}
+
+	return writeRelated(client, opts)
 }
 
 // listsKind tells whether a dump from the api-server lists resources of
@@ -2055,6 +2075,10 @@ func startWriteWorkers(opts *options) (chan resourceWriteJob, chan processingEve
 				// (normalization, sealing).
 				kind := kindKey(job.item)
 
+				if opts.related != nil {
+					opts.related.observe(job.item, job.isNamespaced)
+				}
+
 				filePath, err := processUnstructured(job.item, job.isNamespaced, opts)
 				if err != nil {
 					events <- processingEvent{
@@ -2387,11 +2411,16 @@ func labelSkip(item *unstructured.Unstructured, opts *options) normalize.Skip {
 		return normalize.Skip{Reason: skipReasonSelector}
 	}
 
-	if itemLabels[excludeLabel] == "true" {
+	if hasExcludeLabel(itemLabels) {
 		return normalize.Skip{Reason: skipReasonExcludeLabel}
 	}
 
 	return normalize.Skip{}
+}
+
+// hasExcludeLabel tells whether labels hold excludeLabel set to "true".
+func hasExcludeLabel(labels map[string]string) bool {
+	return labels[excludeLabel] == "true"
 }
 
 // joinLabelSelectors combines label selectors (all must match), ignoring

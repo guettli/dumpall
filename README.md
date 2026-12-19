@@ -351,6 +351,20 @@ kubectl label configmap scratch dumpall.guettli.github.io/exclude=true
 
 The label excludes only the labeled resource: a labeled Namespace is not dumped, but the resources in it are (use `--exclude-namespaces` for that).
 
+With a selection (`--namespaces`, `--kind`, `--name-regex`, `--selector`), `--include-related` also dumps the cluster-scoped resources the selected resources need, like Velero adds the CRDs of the custom resources it backs up. So a namespace can be restored into another cluster:
+
+- the CRDs of the custom resources,
+- the ClusterRoleBindings whose subjects are ServiceAccounts of the selected namespaces, and the ClusterRoles of those and of RoleBindings,
+- the StorageClasses and PersistentVolumes of PVCs and StatefulSet volume claim templates,
+- the IngressClasses of Ingresses, the PriorityClasses and RuntimeClasses of Pod templates,
+- the webhook configurations and APIServices backed by Services of the selected namespaces.
+
+The exclude label, the ignore config and `--skip-owned` still apply to them.
+
+```terminal
+dumpall --backup --sops-age-recipient age1... -n shop --include-related -o shop-backup
+```
+
 To skip resources whose `metadata.name` matches a glob, use `--skip-name-glob`, for example `--skip-name-glob 'foo-*'` skips every resource whose name starts with `foo-`. The glob is anchored, so `foo-*` matches `foo-bar` but not `myfoo-bar`. For more selective skipping (by kind, group, or namespace too), use `skipResources` in the ignore config (see below).
 
 To skip resources that are created by a controller or operator (i.e. resources with an entry in
@@ -458,6 +472,7 @@ Flags:
   -h, --help                               help for dumpall
       --ignore-config file                 Path to a YAML file with ignore rules
       --ignore-config-use-common           Use the embedded common ignore config
+      --include-related                    Also dump the cluster-scoped resources the dumped resources need, although --namespaces, --kind, --name-regex or --selector do not select them: the CRDs of custom resources, the ClusterRoleBindings of their ServiceAccounts and the ClusterRoles of those and of RoleBindings, the StorageClasses and PersistentVolumes of PVCs, IngressClasses, PriorityClasses, RuntimeClasses, and the webhook configurations and APIServices backed by their Services. The exclude label, the ignore config and --skip-owned still apply
       --kind string                        Comma-separated list of kind globs to dump (e.g. 'ConfigMap,Secret,Cluster*')
       --kubeconfig string                  Path to the kubeconfig file (default: $KUBECONFIG or ~/.kube/config)
       --metrics-file string                Write the outcome of the run (success, duration, resources per kind) to this file in the Prometheus text format, for the textfile collector of the node-exporter (name it *.prom). Written also when the run fails. Must be outside the out-dir
