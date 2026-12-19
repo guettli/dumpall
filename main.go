@@ -389,7 +389,7 @@ use kubenorm directly.`,
 	rootCmd.Flags().StringVar(&opts.excludeNamespacesCSV, "exclude-namespaces", "", "Comma-separated list of namespace globs to fully exclude (e.g. 'foo-*,test-*'). Drops the Namespace object plus all resources inside; uses fieldSelector to skip those namespaces api-server-side")
 	rootCmd.Flags().Var((*pathValue)(&opts.readYamlFrom), "read-yaml-from", "Deprecated, use kubenorm norm. Read YAML manifests from a file or directory instead of connecting to the api-server.")
 	rootCmd.Flags().Var((*pathValue)(&opts.readResourceNamesFrom), "read-resource-names-from", "Read resource identifiers (kind/namespace/name) from a YAML file or directory and dump only those resources. Useful to dump a specific subset of cluster resources from the api-server.")
-	rootCmd.Flags().StringVar(&opts.metricsFile, "metrics-file", "", "Write the outcome of the run (success, duration, resources per kind) to this file in the Prometheus text format, for the textfile collector of the node-exporter (name it *.prom). Written also when the run fails")
+	rootCmd.Flags().StringVar(&opts.metricsFile, "metrics-file", "", "Write the outcome of the run (success, duration, resources per kind) to this file in the Prometheus text format, for the textfile collector of the node-exporter (name it *.prom). Written also when the run fails. Must be outside the out-dir")
 	rootCmd.Flags().StringVar(&opts.comment, "comment", "", "Additional comment line to add at the top of each output YAML file")
 	rootCmd.Flags().StringVarP(&opts.fileName, "file-name", "f", "", "Alias for --read-yaml-from (hidden)")
 	rootCmd.Flags().StringVar(&opts.dir, "dir", "", "Alias for --read-yaml-from (hidden)")

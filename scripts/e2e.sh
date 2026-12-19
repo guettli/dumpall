@@ -194,6 +194,8 @@ last_success=$(grep '^dumpall_last_success_timestamp_seconds' "$prom")
 ! dumpall -o "$work/metrics-dump" --metrics-file "$prom" 2>/dev/null || fail "test setup: dump into an existing dir succeeded"
 grep -q '^dumpall_last_run_success{.*} 0$' "$prom" || { cat "$prom"; fail "--metrics-file: failed run not recorded"; }
 grep -qxF "$last_success" "$prom" || { cat "$prom"; fail "--metrics-file: last success not kept after a failed run"; }
+! dumpall -o "$work/metrics-in-out" --metrics-file "$work/metrics-in-out/dumpall.prom" 2>/dev/null || fail "--metrics-file in the out-dir accepted"
+[ ! -e "$work/metrics-in-out" ] || fail "--metrics-file in the out-dir: dump written"
 
 echo "--- --exclude-namespaces"
 dumpall -o "$work/excluded" --exclude-namespaces 'dumpall-*' >"$work/excluded.log" 2>&1
