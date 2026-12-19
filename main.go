@@ -2421,7 +2421,7 @@ func labelSkip(item *unstructured.Unstructured, opts *options) normalize.Skip {
 
 // hasExcludeLabel tells whether labels hold excludeLabel set to "true".
 func hasExcludeLabel(labels map[string]string) bool {
-	return labels[excludeLabel] == "true"
+	return labels[excludeLabel] == valueTrue
 }
 
 // joinLabelSelectors combines label selectors (all must match), ignoring
