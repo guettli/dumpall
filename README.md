@@ -601,9 +601,11 @@ binary and runs as non-root.
 [examples/cronjob/dumpall.yaml](examples/cronjob/dumpall.yaml) runs dumpall
 every night in the cluster (in-cluster config, a read-only ClusterRole) and
 pushes the dump to a git repository: git history is the retention, and every
-change of the cluster is a commit. For a backup to restore from, add
-`--backup` and `--sops-age-recipient` (and give the ClusterRole access to
-Secrets, which it has already).
+change of the cluster is a commit (a run without changes besides
+`_dumpall_meta.yaml` commits nothing). For a backup to restore from, replace
+`--skip-owned` and `--ignore-config-use-common` (`--backup` refuses them) with
+`--backup` and `--sops-age-recipient`; the ClusterRole may read Secrets
+already.
 
 ## Monitoring scheduled dumps
 
