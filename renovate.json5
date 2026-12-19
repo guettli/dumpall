@@ -3,7 +3,7 @@
 // with an empty command allowlist: no postUpgradeTasks.
 //
 // Own modules (github.com/guettli/kubenorm, minisops): as soon as released,
-// automerged when CI is green. A merge to main releases dumpall, so a kubenorm
+// not rate-limited, automerged when CI is green. A merge to main releases dumpall, so a kubenorm
 // fix reaches dumpall within about an hour (the workflow runs hourly).
 //
 // Everything else: weekly, grouped, 14 days after a release, no automerge.
@@ -48,11 +48,17 @@
     },
     {
       // Own modules: no waiting, no schedule, automerge (needs green CI).
+      // Exempt from prConcurrentLimit and prHourlyLimit: with 5 third-party
+      // PRs open, kubenorm v1.84.0 sat "Rate-Limited" on the dashboard and
+      // dumpall stayed on v1.69.0 (same as gitops#1110). 0 on an upgrade
+      // lifts the limit for that branch only.
       matchManagers: ["gomod"],
       matchPackageNames: ["github.com/guettli/**"],
       groupName: null,
       schedule: ["at any time"],
       minimumReleaseAge: null,
+      prConcurrentLimit: 0,
+      prHourlyLimit: 0,
       automerge: true,
       automergeType: "pr",
       platformAutomerge: false,
