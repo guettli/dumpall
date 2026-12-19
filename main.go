@@ -88,6 +88,20 @@ type dumpMeta struct {
 	// Backup: the dump was made with --backup (complete, Secrets
 	// encrypted), see dumpall render.
 	Backup bool `yaml:"backup,omitempty"`
+	// DumpallVersion: the version of dumpall that wrote the dump.
+	DumpallVersion string `yaml:"dumpallVersion,omitempty"`
+	// Context: the kubeconfig context, empty if the kubeconfig has none.
+	Context string `yaml:"context,omitempty"`
+	// ServerVersion: the Kubernetes version of the api-server, empty if
+	// the api-server did not tell.
+	ServerVersion string `yaml:"serverVersion,omitempty"`
+	// Flags: the flags that select or change what the dump contains, as
+	// given on the command line (see recordedFlags).
+	Flags map[string]string `yaml:"flags,omitempty"`
+	// ResourceCount: the number of resources written; Resources: per kind
+	// (Kind.group, Kind for the core group).
+	ResourceCount int            `yaml:"resourceCount"`
+	Resources     map[string]int `yaml:"resources,omitempty"`
 }
 
 type options struct {
@@ -180,6 +194,11 @@ type options struct {
 	// kubeconfig holds --kubeconfig and --context. Nil means defaults
 	// ($KUBECONFIG or ~/.kube/config, current-context).
 	kubeconfig *kubeconfigOptions
+	// flags: the flags recorded in _dumpall_meta.yaml (see recordedFlags).
+	flags map[string]string
+	// resourceCounts: the resources written per kind, for
+	// _dumpall_meta.yaml (see consumeProcessingEvents).
+	resourceCounts map[string]int
 }
 
 type resourceNameKey struct {
@@ -204,9 +223,11 @@ type gvrListJob struct {
 
 type processingEvent struct {
 	writtenFile string
-	logMessage  string
-	unlisted    *unlistedType
-	err         error
+	// kind of the written resource, see kindKey.
+	kind       string
+	logMessage string
+	unlisted   *unlistedType
+	err        error
 }
 
 type fileValue string
@@ -288,6 +309,8 @@ use kubenorm directly.`,
 			if err != nil {
 				return err
 			}
+
+			opts.flags = recordedFlags(cmd.Flags())
 
 			if cmd.Flags().Changed("remove-out-dir") {
 				fmt.Fprintln(deprecationOut, "Warning: --remove-out-dir (-r) is deprecated and will be removed. Use --clean-out-dir.")
@@ -579,6 +602,21 @@ func kubeClientConfig(kc *kubeconfigOptions) clientcmd.ClientConfig { //nolint:i
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, configOverrides)
 }
 
+// contextName is the kubeconfig context dumpall reads from: --context or
+// the current-context; empty if there is none.
+func contextName(kc *kubeconfigOptions) string {
+	if kc != nil && kc.context != "" {
+		return kc.context
+	}
+
+	raw, err := kubeClientConfig(kc).RawConfig()
+	if err != nil {
+		return ""
+	}
+
+	return raw.CurrentContext
+}
+
 // announceContext prints the context and api-server dumpall reads from.
 func announceContext(contextName string, kubeconfig clientcmd.ClientConfig, host string) {
 	if contextName == "" {
@@ -671,11 +709,24 @@ func runDump(opts *options) error {
 		return fmt.Errorf("failed to create output directory: %w", err)
 	}
 
+	serverVersion := ""
+
+	info, err := discoveryClient.ServerVersion()
+	if err == nil {
+		serverVersion = info.GitVersion
+	}
+
 	err = writeDumpMeta(opts.outputDir, dumpMeta{
 		ClusterHost:       config.Host,
 		SealedSecretsCert: sealedCert,
 		Unlisted:          unlistedNames(opts.unlisted),
 		Backup:            opts.backup,
+		DumpallVersion:    getBuildVersion(),
+		Context:           contextName(opts.kubeconfig),
+		ServerVersion:     serverVersion,
+		Flags:             opts.flags,
+		ResourceCount:     sumCounts(opts.resourceCounts),
+		Resources:         opts.resourceCounts,
 	})
 	if err != nil {
 		return err
@@ -2004,6 +2055,7 @@ func startWriteWorkers(opts *options) (chan resourceWriteJob, chan processingEve
 
 				events <- processingEvent{
 					writtenFile: filePath,
+					kind:        kindKey(job.item),
 				}
 			}
 		}()
@@ -2059,6 +2111,12 @@ func consumeProcessingEvents(events <-chan processingEvent, opts *options) (int6
 			fmt.Println(event.logMessage)
 		case event.writtenFile != "":
 			fileCount++
+
+			if opts.resourceCounts == nil {
+				opts.resourceCounts = map[string]int{}
+			}
+
+			opts.resourceCounts[event.kind]++
 
 			if !opts.quiet {
 				fmt.Printf("Written: %s\n", event.writtenFile)
@@ -2395,6 +2453,51 @@ func writeDumpMeta(outputDir string, m dumpMeta) error {
 	}
 
 	return nil
+}
+
+// unrecordedFlags do not change what a dump contains (or are recorded in
+// their own field, like the context), so _dumpall_meta.yaml leaves them out.
+// --kubeconfig is a local path.
+var unrecordedFlags = []string{"out-dir", "quiet", "clean-out-dir", "remove-out-dir", "kubeconfig", "context"}
+
+// recordedFlags returns the flags given on the command line, for
+// _dumpall_meta.yaml: a dump tells how it was made.
+func recordedFlags(flags *pflag.FlagSet) map[string]string {
+	recorded := map[string]string{}
+
+	flags.Visit(func(f *pflag.Flag) {
+		if slices.Contains(unrecordedFlags, f.Name) {
+			return
+		}
+
+		recorded[f.Name] = f.Value.String()
+	})
+
+	if len(recorded) == 0 {
+		return nil
+	}
+
+	return recorded
+}
+
+// kindKey names the kind of item for the counts of _dumpall_meta.yaml:
+// Kind.group like kubectl, Kind for the core group.
+func kindKey(item *unstructured.Unstructured) string {
+	gk := item.GroupVersionKind().GroupKind()
+	if gk.Group == "" {
+		return gk.Kind
+	}
+
+	return gk.Kind + "." + gk.Group
+}
+
+func sumCounts(counts map[string]int) int {
+	total := 0
+	for _, n := range counts {
+		total += n
+	}
+
+	return total
 }
 
 func readDumpMeta(dumpDir string) (dumpMeta, error) {

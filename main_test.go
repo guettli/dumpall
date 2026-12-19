@@ -9,10 +9,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/guettli/kubenorm/normalize"
 	"github.com/spf13/cobra"
@@ -1852,5 +1854,71 @@ func TestReadYAMLFrom_NamespaceWarningIgnoresLabelFilter(t *testing.T) {
 
 	if len(opts.unmatchedNamespaces) != 0 {
 		t.Fatalf("demo has a resource (dropped by --selector), want no unmatched namespace, got %v", opts.unmatchedNamespaces)
+	}
+}
+
+func TestRecordedFlags(t *testing.T) {
+	t.Parallel()
+
+	cmd := buildRootCmd()
+
+	err := cmd.ParseFlags([]string{"-n", "a,b", "--quiet", "-o", "dir", "--context", "c", "--skip-owned"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := recordedFlags(cmd.Flags())
+
+	want := map[string]string{"namespaces": "a,b", "skip-owned": "true"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	if recordedFlags(buildRootCmd().Flags()) != nil {
+		t.Fatal("no flags given: want nil, so the meta file has no empty flags map")
+	}
+}
+
+func TestKindKey(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ apiVersion, kind, want string }{
+		{"v1", "ConfigMap", "ConfigMap"},
+		{"apps/v1", "Deployment", "Deployment.apps"},
+		{"example.com/v1alpha1", "Widget", "Widget.example.com"},
+	} {
+		u := &unstructured.Unstructured{}
+		u.SetAPIVersion(tc.apiVersion)
+		u.SetKind(tc.kind)
+
+		if got := kindKey(u); got != tc.want {
+			t.Errorf("kindKey(%s %s) = %q, want %q", tc.apiVersion, tc.kind, got, tc.want)
+		}
+	}
+}
+
+func TestDumpMeta_RoundTrip(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	want := dumpMeta{
+		ClusterHost: "https://h", DumpallVersion: "v1.2.3", Context: "prod", ServerVersion: "v1.37.0",
+		Flags: map[string]string{"kind": "ConfigMap"}, ResourceCount: 3,
+		Resources: map[string]int{"ConfigMap": 2, "Deployment.apps": 1},
+	}
+
+	err := writeDumpMeta(dir, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readDumpMeta(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got.DumpedAt = time.Time{}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }

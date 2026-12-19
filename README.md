@@ -517,6 +517,28 @@ dumpall itself always writes such values quoted.
 
 `--no-skip-summary` hides the summary.
 
+## Dump metadata
+
+Every dump from the api-server has a `_dumpall_meta.yaml` that tells how it was
+made, so a dump found months later is self-describing:
+
+```yaml
+dumpedAt: 2026-12-19T10:00:00Z
+clusterHost: https://10.0.0.1:6443
+dumpallVersion: v0.70.0
+context: prod
+serverVersion: v1.34.2
+flags:              # the flags given that change what the dump contains
+  namespaces: shop
+  skip-owned: "true"
+resourceCount: 42
+resources:          # per kind (Kind.group, Kind for the core group)
+  ConfigMap: 7
+  Deployment.apps: 3
+unlisted:           # types that could not be listed, see --strict
+  - deployments.apps
+```
+
 ## See Changes
 
 After running dumpall you can modify your cluster, or just wait some time.
