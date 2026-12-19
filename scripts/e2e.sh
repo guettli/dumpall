@@ -184,6 +184,17 @@ grep -q '^context: e2e$' "$meta" || { cat "$meta"; fail "context not in _dumpall
 grep -q '^    name-regex: \^app-config\$$' "$meta" || { cat "$meta"; fail "flags not in _dumpall_meta.yaml"; }
 ! grep -q '^    \(quiet\|out-dir\):' "$meta" || { cat "$meta"; fail "flags that do not change the dump recorded"; }
 
+echo "--- --metrics-file"
+prom=$work/metrics/dumpall.prom
+mkdir -p "$work/metrics"
+dumpall -o "$work/metrics-dump" -n dumpall-e2e --kind ConfigMap --metrics-file "$prom"
+grep -q '^dumpall_last_run_success{out_dir=".*",context="e2e"} 1$' "$prom" || { cat "$prom"; fail "--metrics-file: success missing"; }
+grep -q '^dumpall_resources{.*,kind="ConfigMap"} [1-9]' "$prom" || { cat "$prom"; fail "--metrics-file: counts per kind missing"; }
+last_success=$(grep '^dumpall_last_success_timestamp_seconds' "$prom")
+! dumpall -o "$work/metrics-dump" --metrics-file "$prom" 2>/dev/null || fail "test setup: dump into an existing dir succeeded"
+grep -q '^dumpall_last_run_success{.*} 0$' "$prom" || { cat "$prom"; fail "--metrics-file: failed run not recorded"; }
+grep -qxF "$last_success" "$prom" || { cat "$prom"; fail "--metrics-file: last success not kept after a failed run"; }
+
 echo "--- --exclude-namespaces"
 dumpall -o "$work/excluded" --exclude-namespaces 'dumpall-*' >"$work/excluded.log" 2>&1
 ! grep . "$work/excluded.log" || fail "--exclude-namespaces skipped resources (log above)"

@@ -460,6 +460,7 @@ Flags:
       --ignore-config-use-common           Use the embedded common ignore config
       --kind string                        Comma-separated list of kind globs to dump (e.g. 'ConfigMap,Secret,Cluster*')
       --kubeconfig string                  Path to the kubeconfig file (default: $KUBECONFIG or ~/.kube/config)
+      --metrics-file string                Write the outcome of the run (success, duration, resources per kind) to this file in the Prometheus text format, for the textfile collector of the node-exporter (name it *.prom). Written also when the run fails
   -x, --name-regex string                  Only dump resources where metadata.name matches this regex
   -n, --namespaces string                  Comma-separated list of namespaces (or globs) to dump; _cluster selects cluster-scoped resources
   -o, --out-dir dir                        Output directory (must not exist) (default out)
@@ -538,6 +539,34 @@ resourceCount: 42
 resources:              # per kind (Kind.group, Kind for the core group)
     ConfigMap: 7
     Deployment.apps: 3
+```
+
+## Monitoring scheduled dumps
+
+With `--metrics-file` dumpall writes the outcome of each run in the Prometheus
+text format, for the textfile collector of the node-exporter (name the file
+`*.prom`). It is written also when the run fails (bad flags, `--strict`,
+api-server unreachable):
+
+```text
+dumpall_last_run_success{out_dir="out",context="prod"} 1
+dumpall_last_run_timestamp_seconds{out_dir="out",context="prod"} 1.7e+09
+dumpall_last_success_timestamp_seconds{out_dir="out",context="prod"} 1.7e+09
+dumpall_last_run_duration_seconds{out_dir="out",context="prod"} 4.2
+dumpall_resources_total{out_dir="out",context="prod"} 812
+dumpall_resources{out_dir="out",context="prod",kind="Deployment.apps"} 31
+dumpall_unlisted_types{out_dir="out",context="prod"} 0
+```
+
+A failed run keeps `dumpall_last_success_timestamp_seconds` of the previous
+file and leaves out the counts. Alert on a failed or missing dump:
+
+```yaml
+- alert: DumpallFailed
+  expr: dumpall_last_run_success == 0
+  for: 1h
+- alert: DumpallStale
+  expr: time() - dumpall_last_success_timestamp_seconds > 2 * 86400
 ```
 
 ## See Changes
