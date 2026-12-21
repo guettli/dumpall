@@ -11,6 +11,7 @@ require (
 	github.com/Masterminds/sprig/v3 v3.3.0 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/emicklei/go-restful/v3 v3.14.0 // indirect
+	github.com/flosch/pongo2/v6 v6.1.0 // indirect
 	github.com/fxamacker/cbor/v2 v2.10.0 // indirect
 	github.com/getsops/gopgagent v0.0.0-20241224165529-7044f28e491e // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
@@ -69,7 +70,7 @@ require (
 	filippo.io/age v1.3.1
 	github.com/bitnami/sealed-secrets v0.41.2
 	github.com/gavv/cobradoc v1.3.2
-	github.com/guettli/kubenorm v1.84.0
+	github.com/guettli/kubenorm v1.86.0
 	github.com/guettli/minisops v0.2.0
 	github.com/hexops/gotextdiff v1.0.3
 	github.com/spf13/cobra v1.10.2
