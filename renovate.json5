@@ -18,6 +18,10 @@
   minimumReleaseAge: "14 days",
   prConcurrentLimit: 5,
   postUpdateOptions: ["gomodTidy"],
+  // The images of examples/ (alpine/git).
+  kubernetes: {
+    managerFilePatterns: ["/^examples/.+\\.yaml$/"],
+  },
   customManagers: [
     {
       // go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 and similar.

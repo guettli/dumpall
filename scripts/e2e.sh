@@ -517,6 +517,12 @@ dumpall --strict --allow-unlisted '*.broken.example.com' -o "$work/broken-allowe
 	fail "--allow-unlisted '*.broken.example.com' did not allow the failed group"
 kubectl delete apiservice v1.broken.example.com >/dev/null
 
+echo "--- examples/cronjob is valid"
+kubectl apply --server-side -f "$repo/examples/cronjob/dumpall.yaml" >/dev/null || fail "examples/cronjob/dumpall.yaml does not apply"
+kubectl auth can-i list secrets --as system:serviceaccount:dumpall:dumpall >/dev/null || fail "example ClusterRole cannot list"
+! kubectl auth can-i delete configmaps --as system:serviceaccount:dumpall:dumpall >/dev/null || fail "example ClusterRole is not read-only"
+kubectl delete -f "$repo/examples/cronjob/dumpall.yaml" --wait=false >/dev/null
+
 echo "--- render: restore a --backup dump"
 # Owned state (an operator's Secret, a CA, ...) is kept, derived objects
 # (ControllerRevisions, Pods, ...) are left out.
@@ -595,5 +601,12 @@ kubectl --context fresh get clusterrole e2e-core-reader >/dev/null || fail "fres
 # Left out (owned ControllerRevision) and kept without owner (owned ConfigMap) differ on purpose.
 SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" --context fresh diff -s -n dumpall-e2e --skip-name-glob 'owned-by-*' "$work/restore" \
 	>"$work/fresh-diff.log" 2>&1 || { cat "$work/fresh-diff.log"; fail "fresh cluster differs from the backup"; }
+
+echo "--- render: a dump without --backup applies to another cluster (raw, it has uid and resourceVersion)"
+grep -q "^  uid: " "$work/default/dumpall-e2e/ConfigMap/app-config.yaml" || fail "test setup: the default dump has no uid"
+"$work/dumpall" render --skip-crds "$work/default" 2>"$work/raw-render.log" >"$work/raw-render.yaml" ||
+	{ cat "$work/raw-render.log"; fail "render of a dump without --backup failed"; }
+kubectl --context fresh apply --server-side -f "$work/raw-render.yaml" >"$work/raw-apply.log" 2>&1 ||
+	{ grep -v '^[a-z].* serverside-applied$' "$work/raw-apply.log"; fail "render of a dump without --backup did not apply"; }
 
 echo "ok (kubenorm $kubenorm_version)"

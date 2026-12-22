@@ -1,0 +1,139 @@
+# dumpall as a Kubernetes CronJob: dump the cluster every night and push the
+# dump to a git repository, so git history shows every change.
+#
+# Before applying, create the Secret with a token that may push to the repo
+# (GitHub: a fine-grained token with "Contents: read and write"):
+#
+#   kubectl create namespace dumpall
+#   kubectl -n dumpall create secret generic dumpall-git \
+#     --from-literal=repo=github.com/example/cluster-dump.git \
+#     --from-literal=token=github_pat_...
+#
+# Pin the image to a release (ghcr.io/guettli/dumpall:vX.Y.Z) instead of latest.
+#
+# For a backup to restore from (dumpall render), replace --skip-owned and
+# --ignore-config-use-common (--backup refuses them) with
+# --backup and --sops-age-recipient=age1...
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dumpall
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dumpall
+  namespace: dumpall
+---
+# Read-only, but for everything: RBAC has no "all but Secrets". Without
+# --dump-secrets dumpall does not list Secrets; restrict the rules to the
+# types you need if the ServiceAccount must not be able to read them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: dumpall-read
+rules:
+- apiGroups: ["*"]
+  resources: ["*"]
+  verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dumpall-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: dumpall-read
+subjects:
+- kind: ServiceAccount
+  name: dumpall
+  namespace: dumpall
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: dumpall
+  namespace: dumpall
+spec:
+  schedule: "17 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          serviceAccountName: dumpall
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile: {type: RuntimeDefault}
+          volumes:
+          - name: work
+            emptyDir: {}
+          # The steps run one after the other: clone, dump, then commit and push.
+          initContainers:
+          - name: clone
+            image: alpine/git:v2.54.1
+            command: [sh, -ec]
+            args:
+            - git clone --quiet --depth 1 "https://${GIT_REPO}" /work/repo
+            env: &gitEnv
+            - {name: HOME, value: /work}
+            # The token comes from the environment, it is not written to
+            # .git/config (the dump container shares the volume).
+            - name: GIT_CONFIG_COUNT
+              value: "1"
+            - name: GIT_CONFIG_KEY_0
+              value: credential.helper
+            - name: GIT_CONFIG_VALUE_0
+              value: '!f() { echo username=dumpall; echo "password=$GIT_TOKEN"; }; f'
+            - name: GIT_REPO
+              valueFrom: {secretKeyRef: {name: dumpall-git, key: repo}}
+            - name: GIT_TOKEN
+              valueFrom: {secretKeyRef: {name: dumpall-git, key: token}}
+            volumeMounts: &workMount
+            - {name: work, mountPath: /work}
+            securityContext: &restricted
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities: {drop: [ALL]}
+          - name: dump
+            image: ghcr.io/guettli/dumpall:latest
+            args:
+            - --quiet
+            - --strict
+            - --skip-owned
+            - --ignore-config-use-common
+            - --clean-out-dir
+            - --out-dir=/work/repo/out
+            env:
+            # The root filesystem is read-only.
+            - {name: TMPDIR, value: /work}
+            volumeMounts: *workMount
+            securityContext: *restricted
+          containers:
+          - name: push
+            image: alpine/git:v2.54.1
+            command: [sh, -ec]
+            args:
+            - |
+              cd /work/repo
+              git add --all out
+              # _dumpall_meta.yaml changes on every run (dumpedAt).
+              if git diff --cached --quiet -- . ':!out/_dumpall_meta.yaml'; then
+                echo "no changes"
+                exit 0
+              fi
+              git -c user.name=dumpall -c user.email=dumpall@localhost commit --quiet -m "dumpall $(date -u +%Y-%m-%dT%H:%MZ)"
+              git push --quiet
+            env: *gitEnv
+            volumeMounts: *workMount
+            securityContext: *restricted

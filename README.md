@@ -14,7 +14,13 @@ out/kube-system/apps_Deployment/coredns.yaml
 out/_cluster/Namespace/kube-system.yaml     (cluster-scoped resources)
 ```
 
-The YAML is written like `kubectl get -o yaml` does.
+The YAML is written like `kubectl get -o yaml` does, with `uid`,
+`resourceVersion` and `status`. So `kubectl apply -f out/` fails for objects
+that already exist in the target cluster, like the built-in ones of a new
+cluster. The errors are `metadata.uid: Invalid value: ...: field is
+immutable` and `the object has been modified`. To apply a dump, use
+[`dumpall render`](#restore-dumpall-render): it removes `uid`,
+`resourceVersion`, `status` and similar fields, and orders the resources.
 
 dumpall talks to the api-server. The normalization (ignore rules, common
 config, output layout) lives in [kubenorm](https://github.com/guettli/kubenorm),
@@ -128,8 +134,9 @@ render` leaves them out when restoring.
 ### Restore (`dumpall render`)
 
 `dumpall render DIR` writes a dump as one YAML stream for
-`kubectl apply --server-side -f -`. Custom resources need their CRDs
-established, so restore in two steps:
+`kubectl apply --server-side -f -`. It works for any dump (see below for
+dumps without `--backup`). Custom resources need their CRDs established, so
+restore in two steps:
 
 ```terminal
 export SOPS_AGE_KEY_FILE=~/.config/sops/age/keys.txt
@@ -212,7 +219,9 @@ What render does:
   cluster still runs, both use the same volume) or a `nodeAffinity` (bound to
   nodes of the old cluster).
 
-It warns if the dump was not made with `--backup` or lacks resource types.
+It warns if the dump was not made with `--backup` (it may lack Secrets,
+resources or fields; credentials outside Secrets are `REDACTED` unless the
+dump was made with `-s`) or lacks resource types.
 
 Limits and advice:
 
@@ -304,10 +313,9 @@ dumpall -s --sops-age-recipient age1... --clean-out-dir -o out
 - The MAC covers only the encrypted values (`mac_only_encrypted`), so you can
   change a label in git without breaking the file.
 - The files are normal SOPS files: `sops decrypt out/NS/Secret/NAME.yaml`
-  works, and so do tools built on SOPS (Flux, ksops, helm-secrets). Restore
-  with `sops decrypt FILE | kubectl apply --server-side -f -` (plain
-  `kubectl apply` would store the values in the last-applied annotation
-  again).
+  works, and tools built on SOPS (Flux, ksops, helm-secrets) can read them.
+  Restore with [`dumpall render`](#restore-dumpall-render): it decrypts and removes
+  the `uid` and `resourceVersion` that a new cluster rejects.
 - SOPS output differs on every run. With `--clean-out-dir`, dumpall keeps the
   encrypted file of the previous dump if the Secret did not change (same
   `uid` and `resourceVersion`, which the api-server changes on every update,
@@ -328,8 +336,9 @@ code for age without the cloud SDKs of the SOPS module.
 
 With `--sealed-secrets-cert` (or `--sealed-secrets-controller`), dumpall writes
 each Secret as a [SealedSecret](https://github.com/bitnami-labs/sealed-secrets).
-The dump can be applied as it is: `kubectl apply -f out/` (or any GitOps tool),
-and the controller creates the Secrets. Their plaintext never touches the
+The controller creates the Secrets from them. No key is needed where you
+apply. Apply the dump with [`dumpall render`](#restore-dumpall-render) (see
+above). Their plaintext never touches the
 disk; credentials that the redaction finds outside of Secrets are an error
 (see above).
 
@@ -365,10 +374,10 @@ dumpall -s --sealed-secrets-controller kube-system/sealed-secrets-controller --c
   `kubeseal --recovery-unseal --recovery-private-key`). Without `-s`, no key
   is needed.
 
-SOPS or Sealed Secrets? Sealed Secrets: plain `kubectl apply`, no key where
-you apply, but one key per cluster, held by its controller. SOPS: one or more
-age keys of your own, works without a controller and for any cluster, but
-applying needs a decryption step (`sops decrypt`, Flux).
+SOPS or Sealed Secrets? Sealed Secrets: no key where you apply, but one key
+per cluster, held by its controller. SOPS: one or more age keys of your own,
+works without a controller and for any cluster, but `dumpall render` needs
+the age key.
 
 To dump only specific namespaces, use `--namespaces` (or `-n`) with a comma-separated list, for example `--namespaces kube-system,default`. Entries may be globs (`'team-*'`), and `_cluster` selects the cluster-scoped resources (including all Namespace objects), like the `_cluster/` directory of the dump: `--namespaces 'demo,_cluster'`. A Namespace object is also selected by its own name. When dumping from the api-server, each entry must match an existing namespace (or `_cluster`); when reading files (`--read-yaml-from`, `diff`, `check-normalized`), an entry that matches no resource prints a warning.
 
@@ -518,7 +527,7 @@ Flags:
   -q, --quiet[=true|false]                      Quiet, suppress output
       --read-resource-names-from path           Read resource identifiers (kind/namespace/name) from a YAML file or directory and dump only those resources. Useful to dump a specific subset of cluster resources from the api-server.
       --read-yaml-from path                     Deprecated, use kubenorm norm. Read YAML manifests from a file or directory instead of connecting to the api-server.
-      --sealed-secrets-cert string              With --dump-secrets (-s): write Secrets as SealedSecrets (https://github.com/bitnami-labs/sealed-secrets), sealed with this certificate (file or URL, like kubeseal --cert). 'kubectl apply' works directly, the controller creates the Secrets. Secrets created by a SealedSecret are skipped (the SealedSecret is their source). With --clean-out-dir, unchanged Secrets keep their sealed file
+      --sealed-secrets-cert string              With --dump-secrets (-s): write Secrets as SealedSecrets (https://github.com/bitnami-labs/sealed-secrets), sealed with this certificate (file or URL, like kubeseal --cert). The controller creates the Secrets; apply the dump with 'dumpall render'. Secrets created by a SealedSecret are skipped (the SealedSecret is their source). With --clean-out-dir, unchanged Secrets keep their sealed file
       --sealed-secrets-controller string        Like --sealed-secrets-cert, but fetch the certificate from the controller through the api-server (namespace/name, e.g. kube-system/sealed-secrets-controller)
       --secrets-as-stringdata[=true|false]      With --dump-secrets (-s): write printable secret values as stringData (decoded from base64), so they are easy to read and edit; binary values stay in data. Use --secrets-as-stringdata=false to keep everything base64-encoded in data (default true)
   -l, --selector string                         Only dump resources whose labels match this label selector, like kubectl get -l (e.g. 'app=web,tier!=cache'). The api-server filters, so other resources are not transferred. Resources labeled dumpall.guettli.github.io/exclude=true are never dumped
@@ -591,6 +600,21 @@ resources:              # per kind (Kind.group, Kind for the core group)
     ConfigMap: 7
     Deployment.apps: 3
 ```
+
+## Container image and CronJob
+
+Every release is also a container image, `ghcr.io/guettli/dumpall:vX.Y.Z`
+(and `:latest`), for linux/amd64 and linux/arm64. It holds only the static
+binary and runs as non-root.
+
+[examples/cronjob/dumpall.yaml](examples/cronjob/dumpall.yaml) runs dumpall
+every night in the cluster (in-cluster config, a read-only ClusterRole) and
+pushes the dump to a git repository: git history is the retention, and every
+change of the cluster is a commit (a run without changes besides
+`_dumpall_meta.yaml` commits nothing). For a backup to restore from, replace
+`--skip-owned` and `--ignore-config-use-common` (`--backup` refuses them) with
+`--backup` and `--sops-age-recipient`; the ClusterRole may read Secrets
+already.
 
 ## Monitoring scheduled dumps
 

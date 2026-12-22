@@ -2,7 +2,7 @@ package main
 
 // Sealed Secrets (https://github.com/bitnami-labs/sealed-secrets): with
 // --sealed-secrets-cert or --sealed-secrets-controller, dumpall writes each
-// Secret as a SealedSecret, so `kubectl apply` works directly and the
+// Secret as a SealedSecret: no key is needed where the dump is applied, the
 // controller creates the Secret again. Sealing and unsealing are done by the
 // kubeseal library, so the files are the same as `kubeseal` writes.
 
