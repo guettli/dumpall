@@ -602,4 +602,11 @@ kubectl --context fresh get clusterrole e2e-core-reader >/dev/null || fail "fres
 SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" --context fresh diff -s -n dumpall-e2e --skip-name-glob 'owned-by-*' "$work/restore" \
 	>"$work/fresh-diff.log" 2>&1 || { cat "$work/fresh-diff.log"; fail "fresh cluster differs from the backup"; }
 
+echo "--- render: a dump without --backup applies to another cluster (raw, it has uid and resourceVersion)"
+grep -q "^  uid: " "$work/default/dumpall-e2e/ConfigMap/app-config.yaml" || fail "test setup: the default dump has no uid"
+"$work/dumpall" render --skip-crds "$work/default" 2>"$work/raw-render.log" >"$work/raw-render.yaml" ||
+	{ cat "$work/raw-render.log"; fail "render of a dump without --backup failed"; }
+kubectl --context fresh apply --server-side -f "$work/raw-render.yaml" >"$work/raw-apply.log" 2>&1 ||
+	{ grep -v '^[a-z].* serverside-applied$' "$work/raw-apply.log"; fail "render of a dump without --backup did not apply"; }
+
 echo "ok (kubenorm $kubenorm_version)"
