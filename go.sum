@@ -80,8 +80,8 @@ github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510 h1:El6M4kTTCOh6aBiKaU
 github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510/go.mod h1:pupxD2MaaD3pAXIBCelhxNneeOaAeabZDe5s4K6zSpQ=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
-github.com/guettli/kubenorm v1.88.0 h1:ZU/LtXPiL24ishlo5Z27p9BebbdmLA06P2kUxvi2x3Y=
-github.com/guettli/kubenorm v1.88.0/go.mod h1:PfJbpuK0eERC3IaT4XVBZ54o5UOXnPi/GHfBtd0JbXE=
+github.com/guettli/kubenorm v1.89.0 h1:0PrdJ2K4s0T05474oFv9MxOR27qXUUn95//mHa9V0Rg=
+github.com/guettli/kubenorm v1.89.0/go.mod h1:PfJbpuK0eERC3IaT4XVBZ54o5UOXnPi/GHfBtd0JbXE=
 github.com/guettli/minisops v0.2.0 h1:MsBIde7WPr3p01oVRYyYu1ejtxf8q3O5Bb+PbPq0Dgo=
 github.com/guettli/minisops v0.2.0/go.mod h1:KGEgxqfLJ8D0LLwOA+znWS+UwoI2DcFMd/ZKrOll5/U=
 github.com/guettli/simplesub v0.1.0 h1:fSRzlD/lPvsbN1U+pKfguxwh2e5MQgBIB6Y5oR11XBw=
