@@ -91,8 +91,10 @@ To reduce accidental leaks, with `--dump-secrets` dumpall:
 
 - creates files with mode 0600 and directories with mode 0700, so only you
   can read them (this includes missing parent directories of `--out-dir`).
-- removes the `kubectl.kubernetes.io/last-applied-configuration` annotation
-  of Secrets: `kubectl apply` stores the whole manifest there, values included.
+- removes the annotations of Secrets that hold a copy of the whole manifest,
+  values included: `kubectl.kubernetes.io/last-applied-configuration`
+  (kubectl apply), `objectset.rio.cattle.io/applied` (Fleet, Rancher) and
+  `kapp.k14s.io/original` (kapp).
 - warns if the output directory is inside a git worktree (unless the secrets are encrypted or sealed).
 
 With `--sops-age-recipient` or sealing, only Secrets are encrypted. If
@@ -108,6 +110,45 @@ found.
 `dumpall diff --dump-secrets` prints changed secret values in the diff (it
 warns about that), so don't use it where the output gets logged. Its
 temporary directories are removed on Ctrl-C, too.
+
+### A single Secret (`dumpall secret`)
+
+To get one Secret with readable values, without dumping the cluster:
+
+```terminal
+dumpall secret -n shop db-credentials
+```
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-credentials
+  namespace: shop
+stringData:
+  host: db.shop.svc
+  password: example-only
+type: Opaque
+```
+
+- Printable values are in `stringData`, binary values stay base64 in `data`.
+- The fields the api-server sets (`uid`, `resourceVersion`,
+  `creationTimestamp`, `managedFields`, `ownerReferences`) are removed, and
+  so are the annotations that hold a copy of the values (kubectl apply,
+  Fleet, kapp). You can edit the output and apply it to any cluster.
+- Apply it with `kubectl apply --server-side -f FILE`. Plain `kubectl apply`
+  would store the values in the last-applied annotation.
+- A service-account-token Secret is bound to the ServiceAccount of its
+  cluster. In another cluster, Kubernetes deletes it.
+- Several names write several Secrets, separated by `---`. If one is missing,
+  the others are written and the command fails.
+- `-n` is one namespace, like in kubectl. Without it, the namespace of the
+  kubeconfig context is used, else `default`. `--context` and `--kubeconfig`
+  work like for a dump.
+- `--base64` keeps all values base64-encoded in `data`, like
+  `kubectl get -o yaml`.
+- The output holds the values in plaintext. Don't commit it unencrypted. A
+  file written with `>` is readable by others unless you set `umask 077`.
 
 ### Backup (`--backup`)
 
@@ -501,6 +542,7 @@ Available Commands:
   gendocs                   Generate usage.md from the command tree
   help                      Help about any command
   render                    Write a dump as one YAML stream to restore it with kubectl apply --server-side
+  secret                    Write Secrets as YAML to stdout, with the values as plain text (stringData)
   show-common-ignore-config Print the embedded common ignore config
   top-churn                 Show resources with the highest generation increase rate between two dumps
   version                   Print the version

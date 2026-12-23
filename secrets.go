@@ -14,6 +14,14 @@ import (
 
 const lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 
+// secretCopyAnnotations hold a full copy of the object, Secret values
+// included, written by apply tools (the same list as kubenorm's redaction).
+var secretCopyAnnotations = []string{
+	lastAppliedAnnotation,             // kubectl apply
+	"objectset.rio.cattle.io/applied", // Fleet, Rancher (Wrangler apply)
+	"kapp.k14s.io/original",           // kapp
+}
+
 // fileMode and dirMode: a dump with --dump-secrets contains plaintext
 // secrets, so only the owner may read it.
 func (o *options) fileMode() os.FileMode {
@@ -32,10 +40,11 @@ func (o *options) dirMode() os.FileMode {
 	return 0o755
 }
 
-// stripLastApplied removes the last-applied-configuration annotation of a
-// Secret. kubectl apply stores the whole manifest there, including the
-// secret values in plaintext. Encrypting data/stringData (SOPS) would not
-// protect them, and the annotation is no part of the desired state.
+// stripLastApplied removes the annotations of a Secret that hold a copy of
+// it (secretCopyAnnotations). kubectl apply, Fleet and kapp store the whole
+// manifest there, including the secret values in plaintext. Encrypting
+// data/stringData (SOPS) would not protect them, and the annotations are no
+// part of the desired state.
 func stripLastApplied(obj map[string]any) {
 	if obj["kind"] != kindSecret {
 		return
@@ -51,7 +60,9 @@ func stripLastApplied(obj map[string]any) {
 		return
 	}
 
-	delete(annotations, lastAppliedAnnotation)
+	for _, key := range secretCopyAnnotations {
+		delete(annotations, key)
+	}
 
 	if len(annotations) == 0 {
 		delete(metadata, "annotations")
