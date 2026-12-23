@@ -75,6 +75,40 @@ data, or control characters other than newline, tab and carriage return) stay
 base64-encoded in `data`. Use `--secrets-as-stringdata=false` to keep all
 values base64-encoded in `data`, like `kubectl get -o yaml`.
 
+### A single Secret (`dumpall secret`)
+
+To get one Secret with readable values, without dumping the cluster:
+
+```terminal
+dumpall secret -n shop db-credentials
+```
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-credentials
+  namespace: shop
+stringData:
+  host: db.shop.svc
+  password: example-only
+type: Opaque
+```
+
+- Printable values are in `stringData`, binary values stay base64 in `data`
+  (`--base64` keeps all of them in `data`).
+- The fields the api-server sets (`uid`, `resourceVersion`,
+  `creationTimestamp`, `managedFields`, `ownerReferences`) and the
+  last-applied annotation are removed, so you can edit the output and apply
+  it to any cluster: `dumpall secret -n shop db-credentials | kubectl apply
+  --server-side -f -` (plain `kubectl apply` would store the values in the
+  last-applied annotation).
+- Several names write several Secrets, separated by `---`. If one is missing,
+  the others are written and the command fails.
+- Without `-n`, the namespace of the kubeconfig context is used, else
+  `default`. `--context` and `--kubeconfig` work like for a dump.
+- The output holds the values in plaintext. Don't commit it unencrypted.
+
 Without `--dump-secrets`, dumpall also replaces credentials outside of
 Secrets with `REDACTED` (kubenorm's `--redact-secrets`): environment values
 with a credential name (`DB_PASSWORD`), `--password=...` arguments, passwords
@@ -501,6 +535,7 @@ Available Commands:
   gendocs                   Generate usage.md from the command tree
   help                      Help about any command
   render                    Write a dump as one YAML stream to restore it with kubectl apply --server-side
+  secret                    Write Secrets as YAML to stdout, with the values as plain text (stringData)
   show-common-ignore-config Print the embedded common ignore config
   top-churn                 Show resources with the highest generation increase rate between two dumps
   version                   Print the version

@@ -12,3 +12,9 @@ useDefault = true
 description = "Go tests and the e2e test use fake passwords"
 targetRules = ["generic-api-key", "generic-password", "generic-credential-uri"]
 paths = ['''_test\.go$''', '''^scripts/e2e\.sh$''']
+
+[[allowlists]]
+description = "Placeholder values in the README examples"
+targetRules = ["generic-password"]
+paths = ['''^README\.md$''']
+regexes = ['''example-only''']

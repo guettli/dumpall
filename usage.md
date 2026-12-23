@@ -29,6 +29,7 @@ dumpall [command] [global flags] [command flags]
 - [dumpall gendocs](#dumpall-gendocs)
 - [dumpall help](#dumpall-help)
 - [dumpall render](#dumpall-render)
+- [dumpall secret](#dumpall-secret)
 - [dumpall show-common-ignore-config](#dumpall-show-common-ignore-config)
 - [dumpall top-churn](#dumpall-top-churn)
 - [dumpall version](#dumpall-version)
@@ -313,6 +314,29 @@ dumpall render <dump-dir> [flags]
       --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): write SealedSecrets of the dump as Secrets
       --skip-crds                    Write everything but the CustomResourceDefinitions
   -v, --verbose                      List the resources that were left out, not only their count
+```
+
+## `dumpall secret`
+
+Write the Secrets with these names as YAML to stdout, separated by ---.
+Printable values are written as stringData (decoded from base64), binary values stay in data.
+The fields the api-server sets (uid, resourceVersion, creationTimestamp, managedFields,
+ownerReferences) and the last-applied-configuration annotation (a copy of the values) are
+removed, so the output applies to any cluster (use kubectl apply --server-side: plain
+kubectl apply stores the values in the last-applied annotation).
+The namespace is --namespace, else the namespace of the kubeconfig context, else default.
+The output contains the plaintext values: do not commit it to git unencrypted.
+
+```text
+dumpall secret <name>... [flags]
+```
+
+### Command Flags
+
+```text
+      --base64             Keep all values base64-encoded in data, like kubectl get -o yaml
+  -h, --help               help for secret
+  -n, --namespace string   Namespace of the Secrets (default: the namespace of the kubeconfig context, else default)
 ```
 
 ## `dumpall show-common-ignore-config`

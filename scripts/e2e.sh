@@ -92,6 +92,17 @@ grep -q "password: s3cret" "$work/raw/dumpall-e2e/Secret/e2e-secret.yaml" || fai
 [ "$(stat -c %a "$work/raw/dumpall-e2e/Secret/e2e-secret.yaml")" = 600 ] || fail "secret dump file not 0600"
 [ "$(stat -c %a "$work/raw")" = 700 ] || fail "secret dump dir not 0700"
 
+echo "--- secret: one Secret to stdout, with stringData"
+"$work/dumpall" secret -n dumpall-e2e e2e-secret >"$work/one-secret.yaml" 2>/dev/null
+grep -q "^  password: s3cret$" "$work/one-secret.yaml" || fail "secret: value missing in stringData"
+! grep -q "$secret_b64\|uid:\|resourceVersion:\|last-applied-configuration" "$work/one-secret.yaml" ||
+	fail "secret: base64 value, server-set field or last-applied annotation in the output"
+"$work/dumpall" secret --base64 -n dumpall-e2e e2e-secret 2>/dev/null | grep -q "password: $secret_b64" || fail "secret --base64: value not base64"
+! "$work/dumpall" secret -n dumpall-e2e e2e-secret no-such-secret >"$work/partial-secret.yaml" 2>"$work/partial-secret.log" ||
+	fail "secret: a missing Secret did not fail"
+grep -q 'no-such-secret' "$work/partial-secret.log" || fail "secret: the missing Secret is not named"
+grep -q "name: e2e-secret" "$work/partial-secret.yaml" || fail "secret: the found Secret is not written when another is missing"
+
 echo "--- --sops-age-recipient encrypts Secrets, unchanged ones keep their file"
 age_keygen() { go run filippo.io/age/cmd/age-keygen@v1.3.1 "$@"; }
 age_keygen -o "$work/age.key" 2>/dev/null
@@ -608,5 +619,14 @@ grep -q "^  uid: " "$work/default/dumpall-e2e/ConfigMap/app-config.yaml" || fail
 	{ cat "$work/raw-render.log"; fail "render of a dump without --backup failed"; }
 kubectl --context fresh apply --server-side -f "$work/raw-render.yaml" >"$work/raw-apply.log" 2>&1 ||
 	{ grep -v '^[a-z].* serverside-applied$' "$work/raw-apply.log"; fail "render of a dump without --backup did not apply"; }
+
+echo "--- secret: the output applies to another cluster with plain kubectl apply"
+kubectl --context fresh create namespace secret-target >/dev/null
+sed 's/namespace: dumpall-e2e/namespace: secret-target/' "$work/one-secret.yaml" | kubectl --context fresh apply -f - >/dev/null ||
+	fail "secret: kubectl apply of the output failed"
+[ "$(kubectl --context fresh get secret -n secret-target e2e-secret -o jsonpath='{.data.password}' | base64 -d)" = s3cret ] ||
+	fail "secret: applied value differs"
+"$work/dumpall" secret -n dumpall-e2e e2e-secret 2>/dev/null | kubectl --context fresh apply --server-side -f - >/dev/null ||
+	fail "secret: kubectl apply of the output into the same namespace of another cluster failed"
 
 echo "ok (kubenorm $kubenorm_version)"
