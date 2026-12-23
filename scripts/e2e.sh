@@ -102,6 +102,11 @@ grep -q "^  password: s3cret$" "$work/one-secret.yaml" || fail "secret: value mi
 	fail "secret: a missing Secret did not fail"
 grep -q 'no-such-secret' "$work/partial-secret.log" || fail "secret: the missing Secret is not named"
 grep -q "name: e2e-secret" "$work/partial-secret.yaml" || fail "secret: the found Secret is not written when another is missing"
+cp "$KUBECONFIG" "$work/ns-kubeconfig"
+kubectl --kubeconfig "$work/ns-kubeconfig" config set-context e2e --namespace dumpall-e2e >/dev/null
+"$work/dumpall" --kubeconfig "$work/ns-kubeconfig" secret e2e-secret 2>"$work/ns-secret.log" | grep -q "^  password: s3cret$" ||
+	fail "secret: the namespace of the kubeconfig context is not used"
+grep -q 'Using namespace "dumpall-e2e"' "$work/ns-secret.log" || fail "secret: the namespace of the context is not announced"
 
 echo "--- --sops-age-recipient encrypts Secrets, unchanged ones keep their file"
 age_keygen() { go run filippo.io/age/cmd/age-keygen@v1.3.1 "$@"; }

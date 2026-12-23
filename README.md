@@ -75,6 +75,42 @@ data, or control characters other than newline, tab and carriage return) stay
 base64-encoded in `data`. Use `--secrets-as-stringdata=false` to keep all
 values base64-encoded in `data`, like `kubectl get -o yaml`.
 
+Without `--dump-secrets`, dumpall also replaces credentials outside of
+Secrets with `REDACTED` (kubenorm's `--redact-secrets`): environment values
+with a credential name (`DB_PASSWORD`), `--password=...` arguments, passwords
+in URLs, private keys and tokens in any string (a ConfigMap), and the
+`release` of Helm release ConfigMaps (`HELM_DRIVER=configmap`, Helm 2
+Tiller). A dump is then not a complete backup: applying it sets these values
+to `REDACTED`. Put credentials into Secrets and use `--dump-secrets` with
+encryption.
+
+Dumps made with `--dump-secrets` contain plaintext secrets (base64 is an
+encoding, not protection). Don't commit them unencrypted: use
+`--sops-age-recipient` (see [Encrypted secrets](#encrypted-secrets-sops--age)).
+To reduce accidental leaks, with `--dump-secrets` dumpall:
+
+- creates files with mode 0600 and directories with mode 0700, so only you
+  can read them (this includes missing parent directories of `--out-dir`).
+- removes the annotations of Secrets that hold a copy of the whole manifest,
+  values included: `kubectl.kubernetes.io/last-applied-configuration`
+  (kubectl apply), `objectset.rio.cattle.io/applied` (Fleet, Rancher) and
+  `kapp.k14s.io/original` (kapp).
+- warns if the output directory is inside a git worktree (unless the secrets are encrypted or sealed).
+
+With `--sops-age-recipient` or sealing, only Secrets are encrypted. If
+another resource holds a credential that the redaction above finds, dumpall
+fails with an error that lists every such file and field (not the value)
+instead of writing them in plaintext. Move the value into a Secret, or drop
+the field (`removeFields`) or the resource (`skipResources`) with
+`--ignore-config` (not with `--backup`, which needs every value). The detection looks for names and formats (see kubenorm):
+a value that is only the name of a Secret (`DB_SECRET=db-credentials`) can
+match too, and a password in a config file under a name of its own is not
+found.
+
+`dumpall diff --dump-secrets` prints changed secret values in the diff (it
+warns about that), so don't use it where the output gets logged. Its
+temporary directories are removed on Ctrl-C, too.
+
 ### A single Secret (`dumpall secret`)
 
 To get one Secret with readable values, without dumping the cluster:
@@ -95,53 +131,24 @@ stringData:
 type: Opaque
 ```
 
-- Printable values are in `stringData`, binary values stay base64 in `data`
-  (`--base64` keeps all of them in `data`).
+- Printable values are in `stringData`, binary values stay base64 in `data`.
 - The fields the api-server sets (`uid`, `resourceVersion`,
-  `creationTimestamp`, `managedFields`, `ownerReferences`) and the
-  last-applied annotation are removed, so you can edit the output and apply
-  it to any cluster: `dumpall secret -n shop db-credentials | kubectl apply
-  --server-side -f -` (plain `kubectl apply` would store the values in the
-  last-applied annotation).
+  `creationTimestamp`, `managedFields`, `ownerReferences`) are removed, and
+  so are the annotations that hold a copy of the values (kubectl apply,
+  Fleet, kapp). You can edit the output and apply it to any cluster.
+- Apply it with `kubectl apply --server-side -f FILE`. Plain `kubectl apply`
+  would store the values in the last-applied annotation.
+- A service-account-token Secret is bound to the ServiceAccount of its
+  cluster. In another cluster, Kubernetes deletes it.
 - Several names write several Secrets, separated by `---`. If one is missing,
   the others are written and the command fails.
-- Without `-n`, the namespace of the kubeconfig context is used, else
-  `default`. `--context` and `--kubeconfig` work like for a dump.
-- The output holds the values in plaintext. Don't commit it unencrypted.
-
-Without `--dump-secrets`, dumpall also replaces credentials outside of
-Secrets with `REDACTED` (kubenorm's `--redact-secrets`): environment values
-with a credential name (`DB_PASSWORD`), `--password=...` arguments, passwords
-in URLs, private keys and tokens in any string (a ConfigMap), and the
-`release` of Helm release ConfigMaps (`HELM_DRIVER=configmap`, Helm 2
-Tiller). A dump is then not a complete backup: applying it sets these values
-to `REDACTED`. Put credentials into Secrets and use `--dump-secrets` with
-encryption.
-
-Dumps made with `--dump-secrets` contain plaintext secrets (base64 is an
-encoding, not protection). Don't commit them unencrypted: use
-`--sops-age-recipient` (see [Encrypted secrets](#encrypted-secrets-sops--age)).
-To reduce accidental leaks, with `--dump-secrets` dumpall:
-
-- creates files with mode 0600 and directories with mode 0700, so only you
-  can read them (this includes missing parent directories of `--out-dir`).
-- removes the `kubectl.kubernetes.io/last-applied-configuration` annotation
-  of Secrets: `kubectl apply` stores the whole manifest there, values included.
-- warns if the output directory is inside a git worktree (unless the secrets are encrypted or sealed).
-
-With `--sops-age-recipient` or sealing, only Secrets are encrypted. If
-another resource holds a credential that the redaction above finds, dumpall
-fails with an error that lists every such file and field (not the value)
-instead of writing them in plaintext. Move the value into a Secret, or drop
-the field (`removeFields`) or the resource (`skipResources`) with
-`--ignore-config` (not with `--backup`, which needs every value). The detection looks for names and formats (see kubenorm):
-a value that is only the name of a Secret (`DB_SECRET=db-credentials`) can
-match too, and a password in a config file under a name of its own is not
-found.
-
-`dumpall diff --dump-secrets` prints changed secret values in the diff (it
-warns about that), so don't use it where the output gets logged. Its
-temporary directories are removed on Ctrl-C, too.
+- `-n` is one namespace, like in kubectl. Without it, the namespace of the
+  kubeconfig context is used, else `default`. `--context` and `--kubeconfig`
+  work like for a dump.
+- `--base64` keeps all values base64-encoded in `data`, like
+  `kubectl get -o yaml`.
+- The output holds the values in plaintext. Don't commit it unencrypted. A
+  file written with `>` is readable by others unless you set `umask 077`.
 
 ### Backup (`--backup`)
 

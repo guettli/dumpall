@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/guettli/kubenorm/normalize"
 	"github.com/spf13/cobra"
@@ -33,16 +32,18 @@ func buildSecretCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 		Long: "Write the Secrets with these names as YAML to stdout, separated by ---.\n" +
 			"Printable values are written as stringData (decoded from base64), binary values stay in data.\n" +
 			"The fields the api-server sets (uid, resourceVersion, creationTimestamp, managedFields,\n" +
-			"ownerReferences) and the last-applied-configuration annotation (a copy of the values) are\n" +
+			"ownerReferences) and the annotations that hold a copy of the values (kubectl apply, Fleet, kapp) are\n" +
 			"removed, so the output applies to any cluster (use kubectl apply --server-side: plain\n" +
 			"kubectl apply stores the values in the last-applied annotation).\n" +
+			"A service-account-token Secret is bound to the ServiceAccount of its cluster: in another cluster,\n" +
+			"Kubernetes deletes it.\n" +
 			"The namespace is --namespace, else the namespace of the kubeconfig context, else default.\n" +
 			"The output contains the plaintext values: do not commit it to git unencrypted.",
 		Example:      "  dumpall secret -n shop db-credentials\n  dumpall secret -n shop db-credentials > db-credentials.yaml",
 		SilenceUsage: true,
 		Args:         cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSecret(kubeconfig, s, args, cmd.OutOrStdout())
+			return runSecret(kubeconfig, s, args, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 
@@ -52,22 +53,22 @@ func buildSecretCmd(kubeconfig *kubeconfigOptions) *cobra.Command {
 	return cmd
 }
 
-func runSecret(kubeconfig *kubeconfigOptions, s secretOpts, names []string, out io.Writer) error {
+func runSecret(kubeconfig *kubeconfigOptions, s secretOpts, names []string, out, errOut io.Writer) error {
 	ctx := context.Background()
-
-	namespace := s.namespace
-	if namespace == "" {
-		ns, _, err := kubeClientConfig(kubeconfig).Namespace()
-		if err != nil {
-			return fmt.Errorf("reading the namespace of the kubeconfig context: %w", err)
-		}
-
-		namespace = ns
-	}
 
 	config, err := restConfig(kubeconfig, true)
 	if err != nil {
 		return err
+	}
+
+	namespace := s.namespace
+	if namespace == "" {
+		namespace, _, err = kubeClientConfig(kubeconfig).Namespace()
+		if err != nil {
+			return fmt.Errorf("reading the namespace of the kubeconfig context: %w", err)
+		}
+
+		fmt.Fprintf(errOut, "Using namespace %q (of the context, -n selects another)\n", namespace)
 	}
 
 	client, err := dynamic.NewForConfig(config)
@@ -110,7 +111,7 @@ func runSecret(kubeconfig *kubeconfigOptions, s secretOpts, names []string, out 
 	}
 
 	if len(errs) > 0 && written > 0 {
-		fmt.Fprintf(os.Stderr, "Written %d of %d Secrets.\n", written, len(names))
+		fmt.Fprintf(errOut, "Written %d of %d Secrets.\n", written, len(names))
 	}
 
 	return errors.Join(errs...)
@@ -129,8 +130,8 @@ func formatSecret(obj map[string]any, keepBase64 bool) error {
 	return nil
 }
 
-// cleanSecret removes what the api-server sets and the last-applied
-// annotation, which holds a copy of the values. Unlike cleanForRestore, it
+// cleanSecret removes what the api-server sets and the annotations that
+// hold a copy of the values. Unlike cleanForRestore, it
 // keeps the token of a service-account-token Secret: it is what was asked
 // for.
 func cleanSecret(obj map[string]any) {

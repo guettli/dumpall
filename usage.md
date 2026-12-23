@@ -321,9 +321,11 @@ dumpall render <dump-dir> [flags]
 Write the Secrets with these names as YAML to stdout, separated by ---.
 Printable values are written as stringData (decoded from base64), binary values stay in data.
 The fields the api-server sets (uid, resourceVersion, creationTimestamp, managedFields,
-ownerReferences) and the last-applied-configuration annotation (a copy of the values) are
+ownerReferences) and the annotations that hold a copy of the values (kubectl apply, Fleet, kapp) are
 removed, so the output applies to any cluster (use kubectl apply --server-side: plain
 kubectl apply stores the values in the last-applied annotation).
+A service-account-token Secret is bound to the ServiceAccount of its cluster: in another cluster,
+Kubernetes deletes it.
 The namespace is --namespace, else the namespace of the kubeconfig context, else default.
 The output contains the plaintext values: do not commit it to git unencrypted.
 
