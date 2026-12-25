@@ -52,17 +52,17 @@ dumpall check-normalized <yaml-file-or-dir> [flags]
 ### Command Flags
 
 ```text
-  -s, --dump-secrets                Include secret values
-      --exclude-namespaces string   Comma-separated list of namespace globs to exclude
-  -h, --help                        help for check-normalized
-      --ignore-config file          Path to a YAML file with additional ignore rules
-      --kind string                 Comma-separated list of kind globs to filter (e.g. 'ConfigMap,Secret')
-  -x, --name-regex string           Only check resources where metadata.name matches this regex
-  -n, --namespaces string           Comma-separated list of namespaces (or globs) to filter; _cluster selects cluster-scoped resources
-      --no-common-ignore-config     Disable the embedded common ignore config
-  -q, --quiet                       Suppress progress output (default true)
-      --skip-name-glob string       Skip resources where metadata.name matches this glob
-  -O, --skip-owned                  Skip resources with an owner reference (controlling or not)
+  -s, --dump-secrets[=true|false]              Include secret values
+      --exclude-namespaces string              Comma-separated list of namespace globs to exclude
+  -h, --help[=true|false]                      help for check-normalized
+      --ignore-config file                     Path to a YAML file with additional ignore rules
+      --kind string                            Comma-separated list of kind globs to filter (e.g. 'ConfigMap,Secret')
+  -x, --name-regex string                      Only check resources where metadata.name matches this regex
+  -n, --namespaces string                      Comma-separated list of namespaces (or globs) to filter; _cluster selects cluster-scoped resources
+      --no-common-ignore-config[=true|false]   Disable the embedded common ignore config
+  -q, --quiet[=true|false]                     Suppress progress output (default true)
+      --skip-name-glob string                  Skip resources where metadata.name matches this glob
+  -O, --skip-owned[=true|false]                Skip resources with an owner reference (controlling or not)
 ```
 
 ## `dumpall completion`
@@ -78,7 +78,7 @@ dumpall completion [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for completion
+  -h, --help[=true|false]   help for completion
 ```
 
 ## `dumpall completion bash`
@@ -112,8 +112,8 @@ dumpall completion bash
 ### Command Flags
 
 ```text
-  -h, --help              help for bash
-      --no-descriptions   disable completion descriptions
+  -h, --help[=true|false]              help for bash
+      --no-descriptions[=true|false]   disable completion descriptions
 ```
 
 ## `dumpall completion fish`
@@ -138,8 +138,8 @@ dumpall completion fish [flags]
 ### Command Flags
 
 ```text
-  -h, --help              help for fish
-      --no-descriptions   disable completion descriptions
+  -h, --help[=true|false]              help for fish
+      --no-descriptions[=true|false]   disable completion descriptions
 ```
 
 ## `dumpall completion help`
@@ -154,7 +154,7 @@ dumpall completion help [command] [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for help
+  -h, --help[=true|false]   help for help
 ```
 
 ## `dumpall completion powershell`
@@ -176,8 +176,8 @@ dumpall completion powershell [flags]
 ### Command Flags
 
 ```text
-  -h, --help              help for powershell
-      --no-descriptions   disable completion descriptions
+  -h, --help[=true|false]              help for powershell
+      --no-descriptions[=true|false]   disable completion descriptions
 ```
 
 ## `dumpall completion zsh`
@@ -213,8 +213,8 @@ dumpall completion zsh [flags]
 ### Command Flags
 
 ```text
-  -h, --help              help for zsh
-      --no-descriptions   disable completion descriptions
+  -h, --help[=true|false]              help for zsh
+      --no-descriptions[=true|false]   disable completion descriptions
 ```
 
 ## `dumpall diff`
@@ -233,23 +233,23 @@ dumpall diff <local-dump-dir> [flags]
 ### Command Flags
 
 ```text
-      --allow-unlisted strings       With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP
-  -s, --dump-secrets                 Include secret values in comparison
-      --exclude-namespaces string    Comma-separated list of namespace globs to exclude
-  -h, --help                         help for diff
-      --ignore-config file           Path to a YAML file with ignore rules
-      --kind string                  Comma-separated list of kind globs to compare (e.g. 'ConfigMap,Secret')
-  -x, --name-regex string            Only compare resources where metadata.name matches this regex
-  -n, --namespaces string            Comma-separated list of namespaces (or globs) to compare; _cluster selects cluster-scoped resources
-      --no-common-ignore-config      Disable the embedded common ignore config (compare raw resources)
-      --no-skip-summary              Do not write the summary of skipped resources to stderr
-  -q, --quiet                        Suppress progress output (default true)
-      --read-yaml-from string        Deprecated, use kubenorm diff. Read YAML from file/dir (source A) instead of connecting to cluster
-      --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML: 'kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml'), to compare the values of SealedSecrets written by --sealed-secrets-cert. Needed with --dump-secrets (-s)
-  -l, --selector string              Only compare resources whose labels match this label selector, like kubectl get -l (e.g. 'app=web'). The local dump is filtered by the labels in its files: select by labels the dump kept (the common config removes some, e.g. argocd.argoproj.io/instance, helm.sh/chart)
-      --skip-name-glob string        Skip resources where metadata.name matches this glob
-  -O, --skip-owned                   Skip resources with an owner reference (controlling or not)
-      --strict                       Exit with an error if a resource type could not be listed from the cluster (missing RBAC, broken aggregated API, ...), after printing the diff
+      --allow-unlisted strings                 With --strict: resource types that may fail to list, as RESOURCE.GROUP globs like in RBAC (e.g. 'objectstores.barmancloud.cnpg.io,*.metrics.k8s.io'); a group whose discovery failed is reported as *.GROUP
+  -s, --dump-secrets[=true|false]              Include secret values in comparison
+      --exclude-namespaces string              Comma-separated list of namespace globs to exclude
+  -h, --help[=true|false]                      help for diff
+      --ignore-config file                     Path to a YAML file with ignore rules
+      --kind string                            Comma-separated list of kind globs to compare (e.g. 'ConfigMap,Secret')
+  -x, --name-regex string                      Only compare resources where metadata.name matches this regex
+  -n, --namespaces string                      Comma-separated list of namespaces (or globs) to compare; _cluster selects cluster-scoped resources
+      --no-common-ignore-config[=true|false]   Disable the embedded common ignore config (compare raw resources)
+      --no-skip-summary[=true|false]           Do not write the summary of skipped resources to stderr
+  -q, --quiet[=true|false]                     Suppress progress output (default true)
+      --read-yaml-from string                  Deprecated, use kubenorm diff. Read YAML from file/dir (source A) instead of connecting to cluster
+      --sealed-secrets-key strings             Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML: 'kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml'), to compare the values of SealedSecrets written by --sealed-secrets-cert. Needed with --dump-secrets (-s)
+  -l, --selector string                        Only compare resources whose labels match this label selector, like kubectl get -l (e.g. 'app=web'). The local dump is filtered by the labels in its files: select by labels the dump kept (the common config removes some, e.g. argocd.argoproj.io/instance, helm.sh/chart)
+      --skip-name-glob string                  Skip resources where metadata.name matches this glob
+  -O, --skip-owned[=true|false]                Skip resources with an owner reference (controlling or not)
+      --strict[=true|false]                    Exit with an error if a resource type could not be listed from the cluster (missing RBAC, broken aggregated API, ...), after printing the diff
 ```
 
 ## `dumpall gendocs`
@@ -263,7 +263,7 @@ dumpall gendocs [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for gendocs
+  -h, --help[=true|false]   help for gendocs
 ```
 
 ## `dumpall help`
@@ -278,7 +278,7 @@ dumpall help [command] [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for help
+  -h, --help[=true|false]   help for help
 ```
 
 ## `dumpall render`
@@ -308,15 +308,15 @@ dumpall render <dump-dir> [flags]
 ### Command Flags
 
 ```text
-      --crds-only                    Write only the CustomResourceDefinitions
-  -h, --help                         help for render
-      --include-distro-managed       Also restore what the distribution deploys itself (k3s Addons: coredns, metrics-server, local-path, ...; the Helm charts of k3s HelmCharts). Left out by default, the new cluster deploys its own version
-      --include-gitops               Also restore what Flux or Argo CD manage (labels kustomize.toolkit.fluxcd.io/name, helm.toolkit.fluxcd.io/name, annotation argocd.argoproj.io/tracking-id) and the Helm releases of Flux HelmReleases. Left out by default, GitOps applies them again from Git; their Namespaces and CRDs are restored in any case
-      --namespace-mapping strings    Restore namespaces under another name, OLD:NEW (comma-separated or repeated), like velero restore --namespace-mappings. Changes the namespace of the resources, the Namespace objects, and the namespaces that bindings, PersistentVolumes, webhooks and APIServices refer to; not namespaces inside strings (DNS names in env values or ConfigMaps)
-  -n, --namespaces string            Render only the resources of these namespaces of the dump (comma-separated, globs); _cluster selects the cluster-scoped resources (CRDs, ClusterRoles, ...). A Namespace object counts as its namespace
-      --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): write SealedSecrets of the dump as Secrets
-      --skip-crds                    Write everything but the CustomResourceDefinitions
-  -v, --verbose                      List the resources that were left out, not only their count
+      --crds-only[=true|false]                Write only the CustomResourceDefinitions
+  -h, --help[=true|false]                     help for render
+      --include-distro-managed[=true|false]   Also restore what the distribution deploys itself (k3s Addons: coredns, metrics-server, local-path, ...; the Helm charts of k3s HelmCharts). Left out by default, the new cluster deploys its own version
+      --include-gitops[=true|false]           Also restore what Flux or Argo CD manage (labels kustomize.toolkit.fluxcd.io/name, helm.toolkit.fluxcd.io/name, annotation argocd.argoproj.io/tracking-id) and the Helm releases of Flux HelmReleases. Left out by default, GitOps applies them again from Git; their Namespaces and CRDs are restored in any case
+      --namespace-mapping strings             Restore namespaces under another name, OLD:NEW (comma-separated or repeated), like velero restore --namespace-mappings. Changes the namespace of the resources, the Namespace objects, and the namespaces that bindings, PersistentVolumes, webhooks and APIServices refer to; not namespaces inside strings (DNS names in env values or ConfigMaps)
+  -n, --namespaces string                     Render only the resources of these namespaces of the dump (comma-separated, globs); _cluster selects the cluster-scoped resources (CRDs, ClusterRoles, ...). A Namespace object counts as its namespace
+      --sealed-secrets-key strings            Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): write SealedSecrets of the dump as Secrets
+      --skip-crds[=true|false]                Write everything but the CustomResourceDefinitions
+  -v, --verbose[=true|false]                  List the resources that were left out, not only their count
 ```
 
 ## `dumpall restore`
@@ -345,18 +345,18 @@ dumpall restore <dump-dir> [flags]
 ### Command Flags
 
 ```text
-      --crd-timeout duration         How long to wait for created CRDs to be established (default 2m0s)
-      --dry-run                      Print the plan, check creates and updates with a server-side dry-run, change nothing
-      --existing string              What to do with resources that already exist: skip (report them), update (server-side apply of namespaced resources, no force), fail (stop before writing if one differs) (default "skip")
-  -h, --help                         help for restore
-      --include-distro-managed       Also restore what the distribution deploys itself (k3s Addons: coredns, metrics-server, local-path, ...; the Helm charts of k3s HelmCharts). Left out by default, the new cluster deploys its own version
-      --include-gitops               Also restore what Flux or Argo CD manage (labels kustomize.toolkit.fluxcd.io/name, helm.toolkit.fluxcd.io/name, annotation argocd.argoproj.io/tracking-id) and the Helm releases of Flux HelmReleases. Left out by default, GitOps applies them again from Git; their Namespaces and CRDs are restored in any case
-      --namespace-mapping strings    Restore namespaces under another name, OLD:NEW (see render --namespace-mapping)
-  -n, --namespaces string            Restore only the resources of these namespaces of the dump (comma-separated, globs); _cluster selects the cluster-scoped resources
-      --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): restore SealedSecrets of the dump as Secrets
-      --strict                       Fail if resources were skipped because they differ
-      --update-crds                  With --existing=update: also update CRDs that differ (an older CRD may drop served versions)
-  -v, --verbose                      List every resource with its action, and the resources that were left out
+      --crd-timeout duration                  How long to wait for created CRDs to be established (default 2m0s)
+      --dry-run[=true|false]                  Print the plan, check creates and updates with a server-side dry-run, change nothing
+      --existing string                       What to do with resources that already exist: skip (report them), update (server-side apply of namespaced resources, no force), fail (stop before writing if one differs) (default "skip")
+  -h, --help[=true|false]                     help for restore
+      --include-distro-managed[=true|false]   Also restore what the distribution deploys itself (k3s Addons: coredns, metrics-server, local-path, ...; the Helm charts of k3s HelmCharts). Left out by default, the new cluster deploys its own version
+      --include-gitops[=true|false]           Also restore what Flux or Argo CD manage (labels kustomize.toolkit.fluxcd.io/name, helm.toolkit.fluxcd.io/name, annotation argocd.argoproj.io/tracking-id) and the Helm releases of Flux HelmReleases. Left out by default, GitOps applies them again from Git; their Namespaces and CRDs are restored in any case
+      --namespace-mapping strings             Restore namespaces under another name, OLD:NEW (see render --namespace-mapping)
+  -n, --namespaces string                     Restore only the resources of these namespaces of the dump (comma-separated, globs); _cluster selects the cluster-scoped resources
+      --sealed-secrets-key strings            Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): restore SealedSecrets of the dump as Secrets
+      --strict[=true|false]                   Fail if resources were skipped because they differ
+      --update-crds[=true|false]              With --existing=update: also update CRDs that differ (an older CRD may drop served versions)
+  -v, --verbose[=true|false]                  List every resource with its action, and the resources that were left out
 ```
 
 ## `dumpall secret`
@@ -379,9 +379,9 @@ dumpall secret <name>... [flags]
 ### Command Flags
 
 ```text
-      --base64             Keep all values base64-encoded in data, like kubectl get -o yaml
-  -h, --help               help for secret
-  -n, --namespace string   Namespace of the Secrets (default: the namespace of the kubeconfig context, else default)
+      --base64[=true|false]   Keep all values base64-encoded in data, like kubectl get -o yaml
+  -h, --help[=true|false]     help for secret
+  -n, --namespace string      Namespace of the Secrets (default: the namespace of the kubeconfig context, else default)
 ```
 
 ## `dumpall show-common-ignore-config`
@@ -395,7 +395,7 @@ dumpall show-common-ignore-config [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for show-common-ignore-config
+  -h, --help[=true|false]   help for show-common-ignore-config
 ```
 
 ## `dumpall top-churn`
@@ -415,10 +415,10 @@ dumpall top-churn [<dump-a> <dump-b>] [flags]
 
 ```text
       --dump-wait-dump string[="7m"]   Take two dumps with a wait between them, then compare (default wait: 7m)
-  -h, --help                           help for top-churn
+  -h, --help[=true|false]              help for top-churn
       --kind string                    Comma-separated list of kind globs to dump (for --dump-wait-dump, e.g. 'Deployment,StatefulSet')
   -n, --namespaces string              Comma-separated list of namespaces (or globs) to dump (for --dump-wait-dump); _cluster selects cluster-scoped resources
-      --remove                         Remove the dump directories after comparison (for --dump-wait-dump)
+      --remove[=true|false]            Remove the dump directories after comparison (for --dump-wait-dump)
 ```
 
 ## `dumpall version`
@@ -432,5 +432,5 @@ dumpall version [flags]
 ### Command Flags
 
 ```text
-  -h, --help   help for version
+  -h, --help[=true|false]   help for version
 ```
