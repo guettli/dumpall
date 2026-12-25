@@ -28,7 +28,7 @@ fail() {
 	exit 1
 }
 
-bin=$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.2 use "$k8s_version" -p path)
+bin=$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3 use "$k8s_version" -p path)
 go build -o "$work/dumpall" "$repo"
 kubenorm_version=$(cd "$repo" && go list -m -f '{{.Version}}' github.com/guettli/kubenorm)
 GOBIN=$work go install "github.com/guettli/kubenorm@$kubenorm_version"
@@ -109,7 +109,7 @@ kubectl --kubeconfig "$work/ns-kubeconfig" config set-context e2e --namespace du
 grep -q 'Using namespace "dumpall-e2e"' "$work/ns-secret.log" || fail "secret: the namespace of the context is not announced"
 
 echo "--- --sops-age-recipient encrypts Secrets, unchanged ones keep their file"
-age_keygen() { go run filippo.io/age/cmd/age-keygen@v1.3.1 "$@"; }
+age_keygen() { go run filippo.io/age/cmd/age-keygen@v1.4.0 "$@"; }
 age_keygen -o "$work/age.key" 2>/dev/null
 recipient=$(age_keygen -y "$work/age.key")
 enc_secret=dumpall-e2e/Secret/e2e-secret.yaml
