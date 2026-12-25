@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/guettli/kubenorm/normalize"
@@ -109,6 +112,9 @@ type restoreItem struct {
 	// pending: the type or namespace is created by this restore, the item
 	// can not be checked before.
 	pending string
+	// merge: the object to apply instead of obj (the imagePullSecrets of a
+	// ServiceAccount that exists).
+	merge map[string]any
 }
 
 func (i *restoreItem) id() string {
@@ -213,7 +219,8 @@ func runRestore(r restoreOpts, dir string) error {
 		items[i] = &restoreItem{renderObject: o}
 	}
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	err = rs.plan(ctx, items)
 	if err != nil {
@@ -371,11 +378,19 @@ func (rs *restorer) planExisting(item *restoreItem, live map[string]any, cluster
 
 	item.detail = strings.Join(paths, ", ")
 
+	if groupKind(item.obj) == gkServiceAccount && rs.opts.existing != existingUpdate {
+		if merge := mergeImagePullSecrets(item.obj, live); merge != nil {
+			// Like Velero: the imagePullSecrets of the dump are added (to
+			// the default ServiceAccount of a new namespace, ...).
+			item.action = actionUpdate
+			item.merge = merge
+			item.detail = "imagePullSecrets added"
+
+			return
+		}
+	}
+
 	switch {
-	case groupKind(item.obj) == gkServiceAccount:
-		// Velero merges ServiceAccounts: imagePullSecrets of the dump
-		// are added to the default ServiceAccount of a new namespace.
-		item.action = actionUpdate
 	case rs.opts.existing != existingUpdate:
 		item.action = actionDiffers
 	case groupKind(item.obj) == gkCRD && rs.opts.updateCRDs:
@@ -387,20 +402,65 @@ func (rs *restorer) planExisting(item *restoreItem, live map[string]any, cluster
 	}
 }
 
-func failOnDiffers(items []*restoreItem) error {
-	n := 0
+// mergeImagePullSecrets returns the ServiceAccount to apply if the dump
+// has imagePullSecrets the live one lacks, nil otherwise. Only them: the
+// other fields of a ServiceAccount that exists stay (token Secrets,
+// workload identity annotations of the new cluster).
+func mergeImagePullSecrets(dumped, live map[string]any) map[string]any {
+	have := map[string]bool{}
+	liveList, _ := live["imagePullSecrets"].([]any)
 
-	for _, item := range items {
-		if item.action == actionDiffers || item.action == actionKept || (item.action == actionUpdate && groupKind(item.obj) != gkServiceAccount) {
-			n++
+	for _, s := range liveList {
+		m, _ := s.(map[string]any)
+		have[str(m, "name")] = true
+	}
+
+	merged := slices.Clone(liveList)
+	dumpList, _ := dumped["imagePullSecrets"].([]any)
+
+	for _, s := range dumpList {
+		m, _ := s.(map[string]any)
+		if name := str(m, "name"); name != "" && !have[name] {
+			merged = append(merged, map[string]any{"name": name})
+			have[name] = true
 		}
 	}
 
-	if n == 0 {
+	if len(merged) == len(liveList) {
 		return nil
 	}
 
-	return fmt.Errorf("--existing=fail: %s with other content, nothing was written", countExisting(n))
+	return map[string]any{
+		"apiVersion":       "v1",
+		"kind":             "ServiceAccount",
+		fieldMetadata:      map[string]any{"name": objName(dumped), "namespace": objNamespace(dumped)},
+		"imagePullSecrets": merged,
+	}
+}
+
+// failOnDiffers: --existing=fail stops before writing if a resource exists
+// with other content, or could not be checked.
+func failOnDiffers(items []*restoreItem) error {
+	differs, failed := 0, 0
+
+	for _, item := range items {
+		switch {
+		case item.action == actionError:
+			failed++
+		case item.action == actionDiffers, item.action == actionKept,
+			item.action == actionUpdate && item.merge == nil:
+			differs++
+		}
+	}
+
+	switch {
+	case differs > 0:
+		return fmt.Errorf("--existing=fail: %s with other content, nothing was written", countExisting(differs))
+	case failed > 0:
+		return fmt.Errorf("--existing=fail: %d resources could not be checked (see above), nothing was written", failed)
+	}
+
+	return nil
 }
 
 // dryRunItems checks creates and updates with a server-side dry-run.
@@ -443,15 +503,12 @@ func (rs *restorer) execute(ctx context.Context, items []*restoreItem) {
 		err := rs.write(ctx, item, false)
 
 		switch {
-		case apierrors.IsAlreadyExists(err):
-			item.action = actionDiffers
-			item.detail = "created by someone else during the restore"
 		case err != nil:
 			item.action = actionError
 			item.detail = err.Error()
-		case groupKind(item.obj) == gkCRD && item.action == actionCreate:
+		case groupKind(item.obj) == gkCRD:
 			createdCRDs = append(createdCRDs, objName(item.obj))
-		case item.action == actionUpdate:
+		case item.action == actionUpdate && item.merge == nil:
 			item.detail = rs.stillDiffers(ctx, item)
 		}
 	}
@@ -481,13 +538,14 @@ func (rs *restorer) stillDiffers(ctx context.Context, item *restoreItem) string 
 	return "still differs, fields of other field managers: " + strings.Join(paths, ", ")
 }
 
-// write creates the item, or updates it with server-side apply.
+// write creates or updates the item with server-side apply, without force:
+// a create and a later --existing=update are the same field manager, and a
+// resource a controller created meanwhile (the default ServiceAccount of a
+// new namespace) is merged, conflicts are reported.
 func (rs *restorer) write(ctx context.Context, item *restoreItem, dryRun bool) error {
-	gvk := item.gvk()
-
-	mapping, err := rs.mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	mapping, err := rs.mappingFor(ctx, item)
 	if err != nil {
-		return fmt.Errorf("mapping %s: %w", gvk, err)
+		return err
 	}
 
 	var dry []string
@@ -496,15 +554,13 @@ func (rs *restorer) write(ctx context.Context, item *restoreItem, dryRun bool) e
 	}
 
 	res := rs.resource(mapping, objNamespace(item.obj))
-	u := &unstructured.Unstructured{Object: item.obj}
 
-	if item.action == actionCreate {
-		_, err = res.Create(ctx, u, meta.CreateOptions{FieldManager: restoreFieldManager, DryRun: dry})
-
-		return err //nolint:wrapcheck // reported per item
+	obj := item.obj
+	if item.merge != nil {
+		obj = item.merge
 	}
 
-	data, err := u.MarshalJSON()
+	data, err := (&unstructured.Unstructured{Object: obj}).MarshalJSON()
 	if err != nil {
 		return fmt.Errorf("encoding: %w", err)
 	}
@@ -514,6 +570,43 @@ func (rs *restorer) write(ctx context.Context, item *restoreItem, dryRun bool) e
 	_, err = res.Patch(ctx, objName(item.obj), types.ApplyPatchType, data, meta.PatchOptions{FieldManager: restoreFieldManager, Force: &force, DryRun: dry})
 
 	return err //nolint:wrapcheck // reported per item
+}
+
+// mappingFor resolves the API resource of the item. Discovery may lag
+// behind a CRD that is established: it retries until --crd-timeout.
+func (rs *restorer) mappingFor(ctx context.Context, item *restoreItem) (*apimeta.RESTMapping, error) {
+	gvk := item.gvk()
+	deadline := time.Now().Add(rs.opts.crdTimeout)
+
+	for {
+		mapping, err := rs.mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		if err == nil {
+			return mapping, nil
+		}
+
+		if !apimeta.IsNoMatchError(err) || item.pending == "" || time.Now().After(deadline) {
+			return nil, fmt.Errorf("mapping %s: %w", gvk, err)
+		}
+
+		if !sleepCtx(ctx, time.Second) {
+			return nil, ctx.Err() //nolint:wrapcheck // the cancellation
+		}
+
+		rs.mapper.Reset()
+	}
+}
+
+// sleepCtx sleeps d, false if ctx was cancelled.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 func (rs *restorer) resource(mapping *apimeta.RESTMapping, ns string) dynamic.ResourceInterface { //nolint:ireturn // the dynamic client offers the interface only
@@ -542,7 +635,9 @@ func (rs *restorer) waitForCRDs(ctx context.Context, names []string) {
 				break
 			}
 
-			time.Sleep(500 * time.Millisecond)
+			if !sleepCtx(ctx, 500*time.Millisecond) {
+				return
+			}
 		}
 	}
 }
@@ -647,8 +742,46 @@ func comparableCopy(norm *normalize.Options, obj map[string]any) (map[string]any
 
 	stripLastApplied(c)
 	cleanForRestore(c)
+	dropControllerFields(c)
 
 	return c, nil
+}
+
+// controllerAnnotations are written by controllers after a create: a
+// restored resource has other values than the dump without differing. And
+// the copy kubectl apply (client-side) keeps, no desired state.
+var controllerAnnotations = []string{
+	"kubectl.kubernetes.io/last-applied-configuration",
+	"deployment.kubernetes.io/revision",
+	"pv.kubernetes.io/bind-completed",
+	"pv.kubernetes.io/bound-by-controller",
+	"pv.kubernetes.io/provisioned-by",
+	"volume.beta.kubernetes.io/storage-provisioner",
+	"volume.kubernetes.io/storage-provisioner",
+}
+
+// dropControllerFields removes, for the comparison only, what controllers
+// write after a create.
+func dropControllerFields(obj map[string]any) {
+	metadata := objMetadata(obj)
+
+	annotations := stringMap(metadata, "annotations")
+	for _, a := range controllerAnnotations {
+		delete(annotations, a)
+	}
+
+	if len(annotations) == 0 {
+		delete(metadata, "annotations")
+	}
+
+	switch groupKind(obj) {
+	case gkServiceAccount:
+		// Legacy token Secrets, listed by the token controller.
+		delete(obj, "secrets")
+	case gkPVC:
+		// Set when the PVC binds; a new PV has a new name.
+		delete(stringMap(obj, "spec"), "volumeName")
+	}
 }
 
 // collectDiffPaths appends the paths where a and b differ, down to
@@ -716,6 +849,20 @@ func (rs *restorer) report(verb string, items []*restoreItem, leftOut map[string
 
 	if len(parts) == 0 {
 		parts = append(parts, "nothing to do")
+	}
+
+	if verb == "Dry-run" {
+		pending := 0
+
+		for _, item := range items {
+			if item.pending != "" {
+				pending++
+			}
+		}
+
+		if pending > 0 {
+			parts = append(parts, fmt.Sprintf("%d of the creates not checked, their namespace or CRD is created by this restore", pending))
+		}
 	}
 
 	fmt.Fprintf(rs.out, "%s: %s.\n", verb, strings.Join(parts, "; "))

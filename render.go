@@ -257,6 +257,18 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 		return nil, nil, nil, err
 	}
 
+	type decoded struct {
+		obj    map[string]any
+		rel    string
+		reason string
+	}
+
+	all := make([]decoded, 0, len(files))
+	owners.comesBack = map[string]bool{}
+
+	// Pass 1: what Kubernetes, the distribution or GitOps rebuild. A
+	// resource that is restored, or that GitOps or the distribution create
+	// again, comes back: what its operator renders is left out in pass 2.
 	for _, f := range files {
 		b, err := decryptForRender(f.path, f.data, r.sealedKeys)
 		if err != nil {
@@ -269,10 +281,23 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 		}
 
 		rel, _ := filepath.Rel(dir, f.path)
+		d := decoded{obj: obj, rel: rel, reason: leaveOutReason(obj)}
 
-		reason := leaveOutReason(obj)
+		if d.reason == "" {
+			d.reason = owners.managedReason(obj)
+
+			if uid := str(objMetadata(obj), "uid"); uid != "" {
+				owners.comesBack[uid] = true
+			}
+		}
+
+		all = append(all, d)
+	}
+
+	for _, d := range all {
+		obj, rel, reason := d.obj, d.rel, d.reason
 		if reason == "" {
-			reason = owners.managedReason(obj)
+			reason = owners.ownedReason(obj)
 		}
 
 		if reason != "" {
@@ -473,9 +498,10 @@ func stringMap(m map[string]any, key string) map[string]any {
 
 // derivedKinds are created by their owning controller from the owner's
 // spec, they hold no state of their own: with a controlling owner
-// reference they are left out. Other owned resources (operator generated
-// Secrets, CA certificates, Machines, ...) are kept without the owner
-// reference, the controller adopts them again.
+// reference they are left out. Other owned resources are kept without the
+// owner reference, the controller adopts them again: state (operator
+// generated Secrets, CA certificates, Machines, ...), and what an operator
+// renders if its owner does not come back (see ownership.ownedReason).
 var derivedKinds = map[string]bool{
 	gkPod:                            true,
 	"apps/ReplicaSet":                true,

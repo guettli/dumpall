@@ -32,7 +32,8 @@ const (
 	gkK3sHelmChart              = "helm.cattle.io/HelmChart"
 	gkFluxHelmRelease           = "helm.toolkit.fluxcd.io/HelmRelease"
 	gkCRD                       = "apiextensions.k8s.io/CustomResourceDefinition"
-	secretTypeHelmRelease       = "helm.sh/release.v1" //nolint:gosec // a Secret type, no credential
+	gkSealedSecret              = "bitnami.com/SealedSecret" //nolint:gosec // a kind, no credential
+	secretTypeHelmRelease       = "helm.sh/release.v1"       //nolint:gosec // a Secret type, no credential
 )
 
 const reasonK3sDeployed = "deployed by k3s from its manifests directory (Addons): the new cluster deploys its own version"
@@ -64,31 +65,52 @@ type ownership struct {
 	// (meta.helm.sh/release-namespace) and of the release records.
 	releases       map[string]helmRelease
 	releaseRecords map[string]helmRelease
-	// uids of the resources in the dump.
-	uids map[string]bool
+	// comesBack: uids of the resources of the dump that are restored, or
+	// that GitOps or the distribution create again. See ownedReason.
+	comesBack map[string]bool
 }
 
-// stateKinds hold state a controller can not create again (keys,
-// passwords, CA certificates, volumes): kept even with an owner in the dump.
-var stateKinds = map[string]bool{
+// keptFromGitOps: what Helm or GitOps manage but a restore keeps.
+// Namespaces and CRDs: the other restored resources need them before Flux
+// runs. Secrets, PVCs and PVs: state a new install would not recreate the
+// same (a generated password, the volume of the data).
+var keptFromGitOps = map[string]bool{
+	gkNamespace:        true,
+	gkCRD:              true,
 	gkSecret:           true,
-	gkConfigMap:        true,
 	gkPVC:              true,
 	gkPersistentVolume: true,
 }
 
-// add records the uid of a resource of the dump, and the releases the
-// HelmReleases and HelmCharts of the dump install. Call it for every
-// resource of the dump before managedReason.
+// regeneratedKinds are rendered by an operator from its custom resource
+// (the Services, RBAC and workloads of a CNPG Cluster, ...): with a
+// controlling owner that comes back, they are left out. Custom resources
+// owned by custom resources are kept: they may hold state outside the
+// cluster (Cluster API Machines, Crossplane managed resources).
+var regeneratedKinds = map[string]bool{
+	gkService:                               true,
+	gkServiceAccount:                        true,
+	"rbac.authorization.k8s.io/Role":        true,
+	"rbac.authorization.k8s.io/RoleBinding": true,
+	"apps/Deployment":                       true,
+	"apps/StatefulSet":                      true,
+	"apps/DaemonSet":                        true,
+	gkJob:                                   true,
+	"batch/CronJob":                         true,
+	"policy/PodDisruptionBudget":            true,
+	"networking.k8s.io/Ingress":             true,
+	"networking.k8s.io/NetworkPolicy":       true,
+	"autoscaling/HorizontalPodAutoscaler":   true,
+	"monitoring.coreos.com/ServiceMonitor":  true,
+	"monitoring.coreos.com/PodMonitor":      true,
+	"monitoring.coreos.com/PrometheusRule":  true,
+	"gateway.networking.k8s.io/HTTPRoute":   true,
+	"cert-manager.io/Certificate":           true,
+}
+
+// add records the releases the HelmReleases and HelmCharts of the dump
+// install. Call it for every resource of the dump before managedReason.
 func (o *ownership) add(obj map[string]any) {
-	if uid := str(objMetadata(obj), "uid"); uid != "" {
-		if o.uids == nil {
-			o.uids = map[string]bool{}
-		}
-
-		o.uids[uid] = true
-	}
-
 	gk := groupKind(obj)
 	if gk != gkFluxHelmRelease && gk != gkK3sHelmChart {
 		return
@@ -122,9 +144,13 @@ func (o *ownership) add(obj map[string]any) {
 		return
 	}
 
+	r := helmRelease{class: ownerGitOps, owner: "Flux HelmRelease " + ns + "/" + name}
+	status := stringMap(obj, "status")
+
 	// Flux helm-controller: release name spec.releaseName, else
-	// [targetNamespace-]name; records in storageNamespace (default: the
-	// namespace of the HelmRelease).
+	// [targetNamespace-]name (shortened with a hash if longer than 53
+	// characters); records in storageNamespace (default: the namespace of
+	// the HelmRelease). status.history has the names it used.
 	release := str(spec, "releaseName")
 	if release == "" {
 		release = name
@@ -137,7 +163,7 @@ func (o *ownership) add(obj map[string]any) {
 		target = ns
 	}
 
-	storage := str(stringMap(obj, "status"), "storageNamespace")
+	storage := str(status, "storageNamespace")
 	if storage == "" {
 		storage = str(spec, "storageNamespace")
 	}
@@ -146,18 +172,23 @@ func (o *ownership) add(obj map[string]any) {
 		storage = ns
 	}
 
-	r := helmRelease{class: ownerGitOps, owner: "Flux HelmRelease " + ns + "/" + name}
 	o.releases[target+"/"+release] = r
 	o.releaseRecords[storage+"/"+release] = r
+
+	history, _ := status["history"].([]any)
+	for _, h := range history {
+		m, _ := h.(map[string]any)
+		if hn, hns := str(m, "name"), str(m, "namespace"); hn != "" && hns != "" {
+			o.releases[hns+"/"+hn] = r
+			o.releaseRecords[storage+"/"+hn] = r
+		}
+	}
 }
 
-// managedReason tells why a controller of the new cluster rebuilds obj, ""
-// if none does (or the flags bring it back).
+// managedReason tells why a controller of the new cluster rebuilds obj:
+// the distribution, a Helm controller or GitOps. "" if none does, or the
+// flags bring it back.
 func (o *ownership) managedReason(obj map[string]any) string {
-	if owner := o.controllerInDump(obj); owner != "" {
-		return "created by its controller, a " + owner + " of the dump: the controller creates it again"
-	}
-
 	if reason := o.distroReason(obj); reason != "" {
 		if o.includeDistro {
 			return ""
@@ -166,40 +197,51 @@ func (o *ownership) managedReason(obj map[string]any) string {
 		return reason + " (--include-distro-managed restores it)"
 	}
 
+	if reason, class := o.releaseRecordReason(obj); reason != "" {
+		return o.unlessIncluded(reason, class)
+	}
+
+	if keptFromGitOps[groupKind(obj)] {
+		return ""
+	}
+
 	if reason, class := o.helmReason(obj); reason != "" {
-		if (class == ownerDistro && o.includeDistro) || (class == ownerGitOps && o.includeGitOps) {
-			return ""
-		}
-
-		return reason
+		return o.unlessIncluded(reason, class)
 	}
 
-	reason := gitOpsReason(obj)
-	if reason == "" || o.includeGitOps {
-		return ""
+	if reason := gitOpsReason(obj); reason != "" && !o.includeGitOps {
+		return reason + " (--include-gitops restores it)"
 	}
 
-	// The resources the restore brings back may need them; Flux takes
-	// them over when it runs.
-	if gk := groupKind(obj); gk == gkNamespace || gk == gkCRD {
-		return ""
-	}
-
-	return reason + " (--include-gitops restores it)"
+	return ""
 }
 
-// controllerInDump returns the kind of the controlling owner if the owner
-// is in the dump, "" otherwise. Kinds that hold state are never left out.
-func (o *ownership) controllerInDump(obj map[string]any) string {
-	if stateKinds[groupKind(obj)] {
+func (o *ownership) unlessIncluded(reason string, class ownerClass) string {
+	switch {
+	case class == ownerDistro && o.includeDistro, class == ownerGitOps && o.includeGitOps:
+		return ""
+	case class == ownerDistro:
+		return reason + " (--include-distro-managed restores it)"
+	case class == ownerGitOps:
+		return reason + " (--include-gitops restores it)"
+	}
+
+	return reason
+}
+
+// ownedReason: a resource of a kind an operator renders, whose controlling
+// owner comes back (restored, or created again by GitOps or the
+// distribution). Call it after comesBack is set.
+func (o *ownership) ownedReason(obj map[string]any) string {
+	if !regeneratedKinds[groupKind(obj)] {
 		return ""
 	}
 
 	refs, _ := objMetadata(obj)["ownerReferences"].([]any)
 	for _, ref := range refs {
 		m, _ := ref.(map[string]any)
-		if controller, _ := m["controller"].(bool); controller && o.uids[str(m, "uid")] {
-			return str(m, "kind")
+		if controller, _ := m["controller"].(bool); controller && o.comesBack[str(m, "uid")] {
+			return "rendered by the operator of its owner (" + str(m, "kind") + ", restored or created again): the operator creates it again"
 		}
 	}
 
@@ -222,21 +264,39 @@ func (o *ownership) distroReason(obj map[string]any) string {
 	return ""
 }
 
-// helmReason: resources and release records of a Helm release that a
-// HelmRelease or HelmChart of the dump installs.
-func (o *ownership) helmReason(obj map[string]any) (string, ownerClass) {
-	metadata := objMetadata(obj)
+// releaseRecordReason: the Helm release records (Secrets of type
+// helm.sh/release.v1, also sealed) of a release a controller of the dump
+// installs. With them the controller would take the release as installed.
+func (o *ownership) releaseRecordReason(obj map[string]any) (string, ownerClass) {
+	var secretType, release string
 
-	if groupKind(obj) == gkSecret && str(obj, "type") == secretTypeHelmRelease {
-		labels := stringMap(metadata, "labels")
-		if r, ok := o.releaseRecords[objNamespace(obj)+"/"+str(labels, "name")]; ok {
-			return "Helm release record of " + r.owner + ": the controller installs the release again", r.class
-		}
-
+	switch groupKind(obj) {
+	case gkSecret:
+		secretType = str(obj, "type")
+		release = str(stringMap(objMetadata(obj), "labels"), "name")
+	case gkSealedSecret:
+		template := stringMap(stringMap(obj, "spec"), "template")
+		secretType = str(template, "type")
+		release = str(stringMap(stringMap(template, fieldMetadata), "labels"), "name")
+	default:
 		return "", 0
 	}
 
-	annotations := stringMap(metadata, "annotations")
+	if secretType != secretTypeHelmRelease {
+		return "", 0
+	}
+
+	if r, ok := o.releaseRecords[objNamespace(obj)+"/"+release]; ok {
+		return "Helm release record of " + r.owner + ": the controller installs the release again", r.class
+	}
+
+	return "", 0
+}
+
+// helmReason: resources of a Helm release that a HelmRelease or HelmChart
+// of the dump installs.
+func (o *ownership) helmReason(obj map[string]any) (string, ownerClass) {
+	annotations := stringMap(objMetadata(obj), "annotations")
 
 	name := str(annotations, annotationHelmReleaseName)
 	if name == "" {

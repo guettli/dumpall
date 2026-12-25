@@ -192,18 +192,19 @@ It creates the CRDs first and waits until they are established.
 
 For each resource it prints one of:
 
-- **create**: it does not exist. Created with the field manager
-  `dumpall-restore`.
+- **create**: it does not exist. Created with server-side apply, field
+  manager `dumpall-restore`, no force (a resource a controller created
+  meanwhile, like the `default` ServiceAccount of a new namespace, is merged).
 - **unchanged**: it exists with the content of the dump (compared after
   removing what the api-server sets).
 - **skipped, differs**: it exists with other content, the differing fields
   are listed. It is not changed.
-- **update**: ServiceAccounts that differ are merged (server-side apply, no
-  force; like Velero, the `imagePullSecrets` of the dump get to the `default`
-  ServiceAccount of a new namespace). With `--existing=update` also other
-  namespaced resources. A field another field manager changed is a conflict:
-  reported, not forced. A field that only the cluster has stays, the report
-  lists it.
+- **update**: like Velero, the `imagePullSecrets` of the dump are added to
+  a ServiceAccount that exists (the `default` ServiceAccount of a new
+  namespace); its other fields stay. With `--existing=update` namespaced
+  resources that differ are updated with server-side apply (no force). A
+  field another field manager changed is a conflict: reported, not forced. A
+  field that only the cluster has stays, the report lists it.
 - **kept, cluster-scoped**: with `--existing=update`, cluster-scoped resources
   that differ are not changed (an older CRD can drop served versions;
   `--update-crds` updates CRDs).
@@ -211,8 +212,13 @@ For each resource it prints one of:
   type (missing CRD). The other resources are restored; the exit code is 1.
 
 `--existing=fail` stops before writing anything if a resource exists with
-other content. `--strict` fails if resources were skipped because they
-differ. Running restore again is safe: what was restored is unchanged.
+other content or could not be read. `--strict` fails if resources were
+skipped because they differ. Running restore again is safe: it creates what
+is still missing and changes nothing else. The comparison ignores what
+controllers write after a create (the revision of a Deployment, the binding
+annotations and `volumeName` of a PVC, the token Secrets of a
+ServiceAccount); a resource a controller or user changed since shows as
+differing.
 
 `--dry-run` checks creates and updates with a server-side dry-run (webhooks
 and admission policies run, nothing is stored). Resources in a namespace or
@@ -229,16 +235,20 @@ render too), and listed by owner:
   restores them.
 - What **Flux** or **Argo CD** manage (labels
   `kustomize.toolkit.fluxcd.io/name`, `helm.toolkit.fluxcd.io/name`,
-  annotation `argocd.argoproj.io/tracking-id`), and the Helm release Secrets
-  of Flux `HelmRelease`s (with them, helm-controller would not install the
-  release again). GitOps applies them again from Git. Their Namespaces and
-  CRDs are restored, the other resources of the dump may need them.
+  annotation `argocd.argoproj.io/tracking-id`), the resources of the Helm
+  releases of Flux `HelmRelease`s, and their release records (Secrets of type
+  `helm.sh/release.v1`, also sealed; with them helm-controller would not
+  install the release again). GitOps applies them again from Git.
   `--include-gitops` restores them (a cluster without GitOps, or Git is
-  gone).
-- Resources whose controlling owner is in the dump (the Backups of a CNPG
-  ScheduledBackup, the objects of an operator, ...): the restored owner
-  creates them again. Secrets, ConfigMaps, PVCs and PVs hold state: they are
-  restored.
+  gone). Kept in any case: Namespaces and CRDs (the other restored resources
+  need them before Flux runs), Secrets, PVCs and PVs (state: a chart's
+  generated password must match the data in the volume).
+- What an operator renders from its custom resource (Services,
+  ServiceAccounts, Roles, RoleBindings, workloads, PodDisruptionBudgets,
+  Ingresses, NetworkPolicies, ServiceMonitors, ... with a controlling owner
+  reference) if the owner comes back: restored, or created again by GitOps.
+  Custom resources owned by custom resources are kept (Cluster API Machines,
+  Crossplane managed resources: they stand for machines or cloud resources).
 
 A cluster managed by Flux, restored into a new cluster:
 
@@ -252,7 +262,9 @@ The order does not matter much: restore does not change what Flux created,
 and Flux takes over what restore created. Data in volumes and databases is
 not in a dump: restore a CloudNativePG cluster with `bootstrap.recovery` from
 its object store, not by applying its old `Cluster` with `initdb` (that
-creates an empty database).
+creates an empty database). CNPG `Backup`s that ran are left out (restored,
+they would take a new backup); a recovery from a volume snapshot `Backup`
+needs it from the dump (`--verbose` lists them).
 
 ### Restore (`dumpall render`)
 
@@ -323,10 +335,11 @@ What render does:
   would run again, and counts it on stderr (`--verbose` lists it):
   - derived objects with a controlling owner reference: Pods, ReplicaSets,
     ControllerRevisions, Endpoints, EndpointSlices, Jobs of a CronJob; and
-    any resource whose controlling owner is in the dump, except Secrets,
-    ConfigMaps, PVCs and PVs. These hold state (Secrets of operators, CA
-    certificates of Cluster API, ...): they are kept without the owner
-    reference, and their controller adopts them again.
+    what an operator renders from an owner that comes back, see
+    [`dumpall restore`](#restore-dumpall-restore). Other owned objects hold
+    state (Secrets of operators, CA certificates and Machines of Cluster
+    API, ...): they are kept without the owner reference, and their
+    controller adopts them again.
   - cert-manager CertificateRequests, Orders and Challenges, Leases, and
     CloudNativePG Backups that ran (restored, they would take a new backup).
   - what k3s deploys and what Flux or Argo CD manage, see

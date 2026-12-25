@@ -562,6 +562,9 @@ kubectl create configmap owned-by-flux -n dumpall-e2e --from-literal=a=b --dry-r
 kubectl create configmap owned-by-k3s -n dumpall-e2e --from-literal=a=b --dry-run=client -o yaml |
 	kubectl annotate --local -f - -o yaml 'objectset.rio.cattle.io/owner-gvk=k3s.cattle.io/v1, Kind=Addon' |
 	kubectl create -f - >/dev/null
+# restore adds the imagePullSecrets to a default ServiceAccount that exists.
+kubectl create serviceaccount default -n dumpall-e2e --dry-run=client -o yaml | kubectl apply -f - >/dev/null 2>&1 || true
+kubectl patch serviceaccount default -n dumpall-e2e --type merge -p '{"imagePullSecrets":[{"name":"regcred"}]}' >/dev/null
 dumpall --backup --sops-age-recipient "$recipient" -o "$work/restore"
 ! "$work/dumpall" render "$work/restore" >/dev/null 2>"$work/render-nokey.log" || fail "render decrypted without age key"
 grep -q 'sops decrypt' "$work/render-nokey.log" || { cat "$work/render-nokey.log"; fail "render without key: unexpected error"; }
@@ -650,10 +653,16 @@ restore() { SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" --context target r
 restore --dry-run >"$work/restore-dry.log" 2>&1 || { cat "$work/restore-dry.log"; fail "restore --dry-run failed"; }
 grep -q '^Dry-run: [0-9]* create' "$work/restore-dry.log" || { cat "$work/restore-dry.log"; fail "restore --dry-run: no plan"; }
 ! kubectl --context target get namespace dumpall-e2e >/dev/null 2>&1 || fail "restore --dry-run created a namespace"
+# Like the ServiceAccount controller of a real cluster: the namespace and its
+# default ServiceAccount exist before the restore.
+kubectl --context target create namespace dumpall-e2e >/dev/null
+kubectl --context target create serviceaccount default -n dumpall-e2e >/dev/null
 restore >"$work/restore.log" 2>&1 || { cat "$work/restore.log"; fail "restore into an empty cluster failed"; }
 grep -q 'managed by Flux Kustomization flux-system/apps' "$work/restore.log" || { cat "$work/restore.log"; fail "restore: Flux owner not reported"; }
 kubectl --context target get widget -A -o name | grep -q . || fail "restore: custom resource of a restored CRD missing"
 kubectl --context target get clusterrole e2e-core-reader >/dev/null || fail "restore: cluster-scoped resource missing"
+[ "$(kubectl --context target get serviceaccount -n dumpall-e2e default -o jsonpath='{.imagePullSecrets[*].name}')" = regcred ] ||
+	{ cat "$work/restore.log"; fail "restore: imagePullSecrets not added to the default ServiceAccount"; }
 ! kubectl --context target get configmap -n dumpall-e2e owned-by-flux >/dev/null 2>&1 || fail "restore: Flux-managed ConfigMap restored"
 kubectl --context target get configmap -n dumpall-e2e app-config -o jsonpath='{.metadata.managedFields[*].manager}' | grep -q dumpall-restore ||
 	fail "restore: field manager is not dumpall-restore"
