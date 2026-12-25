@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	dario.cat/mergo v1.0.1 // indirect
-	filippo.io/edwards25519 v1.1.0 // indirect
+	filippo.io/edwards25519 v1.2.0 // indirect
 	filippo.io/hpke v0.4.0 // indirect
 	github.com/Masterminds/goutils v1.1.1 // indirect
 	github.com/Masterminds/semver/v3 v3.4.0 // indirect
@@ -67,7 +67,7 @@ require (
 )
 
 require (
-	filippo.io/age v1.3.1
+	filippo.io/age v1.4.0
 	github.com/bitnami/sealed-secrets v0.41.2
 	github.com/gavv/cobradoc v1.3.2
 	github.com/guettli/kubenorm v1.96.0
