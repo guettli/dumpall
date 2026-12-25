@@ -18,9 +18,10 @@ The YAML is written like `kubectl get -o yaml` does, with `uid`,
 `resourceVersion` and `status`. So `kubectl apply -f out/` fails for objects
 that already exist in the target cluster, like the built-in ones of a new
 cluster. The errors are `metadata.uid: Invalid value: ...: field is
-immutable` and `the object has been modified`. To apply a dump, use
-[`dumpall render`](#restore-dumpall-render): it removes `uid`,
-`resourceVersion`, `status` and similar fields, and orders the resources.
+immutable` and `the object has been modified`. To restore a dump, use
+[`dumpall restore`](#restore-dumpall-restore) or
+[`dumpall render`](#restore-dumpall-render): they remove `uid`,
+`resourceVersion`, `status` and similar fields, and order the resources.
 
 dumpall talks to the api-server. The normalization (ignore rules, common
 config, output layout) lives in [kubenorm](https://github.com/guettli/kubenorm),
@@ -152,7 +153,7 @@ type: Opaque
 
 ### Backup (`--backup`)
 
-`--backup` makes a dump to restore from (see [Restore](#restore-dumpall-render)):
+`--backup` makes a dump to restore from (see [Restore](#restore-dumpall-restore)):
 
 ```terminal
 dumpall --backup --sops-age-recipient age1... --clean-out-dir -o backup
@@ -170,12 +171,107 @@ dumpall --backup --sops-age-recipient age1... --clean-out-dir -o backup
 - `_dumpall_meta.yaml` records `backup: true`.
 
 Objects created by controllers (owned objects) are in the backup; `dumpall
-render` leaves them out when restoring.
+restore` and `dumpall render` leave them out when restoring.
+
+### Restore (`dumpall restore`)
+
+`dumpall restore DIR` restores a dump into the cluster of the current
+context. It creates what is missing and does not change what exists, like
+Velero, Kasten and AKS Backup do by default:
+
+```terminal
+export SOPS_AGE_KEY_FILE=~/.config/sops/age/keys.txt
+dumpall --context new restore --dry-run backup   # the plan, nothing is written
+dumpall --context new restore backup
+```
+
+It selects, decrypts, cleans and orders the resources like
+[`dumpall render`](#restore-dumpall-render) (`-n`, `--namespace-mapping`,
+`--sealed-secrets-key` work the same), and leaves out the same resources.
+It creates the CRDs first and waits until they are established.
+
+For each resource it prints one of:
+
+- **create**: it does not exist. Created with server-side apply, field
+  manager `dumpall-restore`, no force (a resource a controller created
+  meanwhile, like the `default` ServiceAccount of a new namespace, is merged).
+- **unchanged**: it exists with the content of the dump (compared after
+  removing what the api-server sets).
+- **skipped, differs**: it exists with other content, the differing fields
+  are listed. It is not changed.
+- **update**: like Velero, the `imagePullSecrets` of the dump are added to
+  a ServiceAccount that exists (the `default` ServiceAccount of a new
+  namespace); its other fields stay. With `--existing=update` namespaced
+  resources that differ are updated with server-side apply (no force). A
+  field another field manager changed is a conflict: reported, not forced. A
+  field that only the cluster has stays, the report lists it.
+- **kept, cluster-scoped**: with `--existing=update`, cluster-scoped resources
+  that differ are not changed (an older CRD can drop served versions;
+  `--update-crds` updates CRDs).
+- **error**: the create or update failed, or the cluster does not serve the
+  type (missing CRD). The other resources are restored; the exit code is 1.
+
+`--existing=fail` stops before writing anything if a resource exists with
+other content or could not be read. `--strict` fails if resources were
+skipped because they differ. Running restore again is safe: it creates what
+is still missing and changes nothing else. The comparison ignores what
+controllers write after a create (the revision of a Deployment, the binding
+annotations and `volumeName` of a PVC, the token Secrets of a
+ServiceAccount); a resource a controller or user changed since shows as
+differing.
+
+`--dry-run` checks creates and updates with a server-side dry-run (webhooks
+and admission policies run, nothing is stored). Resources in a namespace or
+of a CRD the restore creates can not be checked before.
+
+**What a controller of the new cluster creates again is left out** (by
+render too), and listed by owner:
+
+- What **k3s** deploys from its manifests directory (coredns, metrics-server,
+  local-path, ... with the annotation `objectset.rio.cattle.io/owner-gvk`),
+  the k3s `Addon` objects, and the Helm releases of k3s `HelmChart`s
+  (resources and release Secrets). The new cluster deploys its own version;
+  an old one would stay until the next k3s upgrade. `--include-distro-managed`
+  restores them.
+- What **Flux** or **Argo CD** manage (labels
+  `kustomize.toolkit.fluxcd.io/name`, `helm.toolkit.fluxcd.io/name`,
+  annotation `argocd.argoproj.io/tracking-id`), the resources of the Helm
+  releases of Flux `HelmRelease`s, and their release records (Secrets of type
+  `helm.sh/release.v1`, also sealed; with them helm-controller would not
+  install the release again). GitOps applies them again from Git.
+  `--include-gitops` restores them (a cluster without GitOps, or Git is
+  gone). Kept in any case: Namespaces and CRDs (the other restored resources
+  need them before Flux runs), Secrets, PVCs and PVs (state: a chart's
+  generated password must match the data in the volume).
+- What an operator renders from its custom resource (Services,
+  ServiceAccounts, Roles, RoleBindings, workloads, PodDisruptionBudgets,
+  Ingresses, NetworkPolicies, ServiceMonitors, ... with a controlling owner
+  reference) if the owner comes back: restored, or created again by GitOps.
+  Custom resources owned by custom resources are kept (Cluster API Machines,
+  Crossplane managed resources: they stand for machines or cloud resources).
+
+A cluster managed by Flux, restored into a new cluster:
+
+1. `dumpall restore backup`: Namespaces, CRDs, Secrets that are not in Git
+   (for example the `sops-age` Secret Flux decrypts with), and the resources
+   no GitOps manages.
+2. `flux bootstrap ...` (or install Flux as before): Flux applies the rest
+   from Git.
+
+The order does not matter much: restore does not change what Flux created,
+and Flux takes over what restore created. Data in volumes and databases is
+not in a dump: restore a CloudNativePG cluster with `bootstrap.recovery` from
+its object store, not by applying its old `Cluster` with `initdb` (that
+creates an empty database). CNPG `Backup`s that ran are left out (restored,
+they would take a new backup); a recovery from a volume snapshot `Backup`
+needs it from the dump (`--verbose` lists them).
 
 ### Restore (`dumpall render`)
 
 `dumpall render DIR` writes a dump as one YAML stream for
-`kubectl apply --server-side -f -`. It works for any dump (see below for
+`kubectl apply --server-side -f -`. `kubectl apply` changes resources that
+exist; [`dumpall restore`](#restore-dumpall-restore) creates only what is
+missing. It works for any dump (see below for
 dumps without `--backup`). Custom resources need their CRDs established, so
 restore in two steps:
 
@@ -238,11 +334,16 @@ What render does:
 - **Leaves out** what Kubernetes or a controller creates again, or what
   would run again, and counts it on stderr (`--verbose` lists it):
   - derived objects with a controlling owner reference: Pods, ReplicaSets,
-    ControllerRevisions, Endpoints, EndpointSlices, Leases, cert-manager
-    CertificateRequests, Orders and Challenges, Jobs of a CronJob. Other
-    owned objects hold state (Secrets of operators, CA certificates of
-    Cluster API, Machines, ...): they are kept without the owner reference,
-    and their controller adopts them again.
+    ControllerRevisions, Endpoints, EndpointSlices, Jobs of a CronJob; and
+    what an operator renders from an owner that comes back, see
+    [`dumpall restore`](#restore-dumpall-restore). Other owned objects hold
+    state (Secrets of operators, CA certificates and Machines of Cluster
+    API, ...): they are kept without the owner reference, and their
+    controller adopts them again.
+  - cert-manager CertificateRequests, Orders and Challenges, Leases, and
+    CloudNativePG Backups that ran (restored, they would take a new backup).
+  - what k3s deploys and what Flux or Argo CD manage, see
+    [`dumpall restore`](#restore-dumpall-restore).
   - finished Jobs and Pods (Complete, Failed, Succeeded): they would run
     again.
   - runtime state: Nodes and CSINodes, metrics, Events, IPAddresses (Service
@@ -542,6 +643,7 @@ Available Commands:
   gendocs                   Generate usage.md from the command tree
   help                      Help about any command
   render                    Write a dump as one YAML stream to restore it with kubectl apply --server-side
+  restore                   Restore a dump into the cluster: create what is missing, report what exists
   secret                    Write Secrets as YAML to stdout, with the values as plain text (stringData)
   show-common-ignore-config Print the embedded common ignore config
   top-churn                 Show resources with the highest generation increase rate between two dumps

@@ -121,7 +121,7 @@ func unmatchedNamespaceWarnings(dumpNamespaces map[string]struct{}, r renderOpts
 // namespace: strict and namespace-wide SealedSecrets (dumpall seals strict)
 // are bound to their namespace, the controller would not unseal them.
 func checkSealedSecretMapping(obj map[string]any, mapping map[string]string) error {
-	if groupKind(obj) != "bitnami.com/SealedSecret" {
+	if groupKind(obj) != gkSealedSecret {
 		return nil
 	}
 

@@ -415,6 +415,7 @@ use kubenorm directly.`,
 	rootCmd.AddCommand(buildCheckNormalizedCmd())
 	rootCmd.AddCommand(buildTopChurnCmd(kubeconfig))
 	rootCmd.AddCommand(buildRenderCmd())
+	rootCmd.AddCommand(buildRestoreCmd(kubeconfig))
 	rootCmd.AddCommand(buildSecretCmd(kubeconfig))
 	rootCmd.AddCommand(buildShowCommonIgnoreConfigCmd())
 	rootCmd.AddCommand(buildVersionCmd())

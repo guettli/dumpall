@@ -29,6 +29,7 @@ dumpall [command] [global flags] [command flags]
 - [dumpall gendocs](#dumpall-gendocs)
 - [dumpall help](#dumpall-help)
 - [dumpall render](#dumpall-render)
+- [dumpall restore](#dumpall-restore)
 - [dumpall secret](#dumpall-secret)
 - [dumpall show-common-ignore-config](#dumpall-show-common-ignore-config)
 - [dumpall top-churn](#dumpall-top-churn)
@@ -309,11 +310,53 @@ dumpall render <dump-dir> [flags]
 ```text
       --crds-only                    Write only the CustomResourceDefinitions
   -h, --help                         help for render
+      --include-distro-managed       Also restore what the distribution deploys itself (k3s Addons: coredns, metrics-server, local-path, ...; the Helm charts of k3s HelmCharts). Left out by default, the new cluster deploys its own version
+      --include-gitops               Also restore what Flux or Argo CD manage (labels kustomize.toolkit.fluxcd.io/name, helm.toolkit.fluxcd.io/name, annotation argocd.argoproj.io/tracking-id) and the Helm releases of Flux HelmReleases. Left out by default, GitOps applies them again from Git; their Namespaces and CRDs are restored in any case
       --namespace-mapping strings    Restore namespaces under another name, OLD:NEW (comma-separated or repeated), like velero restore --namespace-mappings. Changes the namespace of the resources, the Namespace objects, and the namespaces that bindings, PersistentVolumes, webhooks and APIServices refer to; not namespaces inside strings (DNS names in env values or ConfigMaps)
   -n, --namespaces string            Render only the resources of these namespaces of the dump (comma-separated, globs); _cluster selects the cluster-scoped resources (CRDs, ClusterRoles, ...). A Namespace object counts as its namespace
       --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): write SealedSecrets of the dump as Secrets
       --skip-crds                    Write everything but the CustomResourceDefinitions
   -v, --verbose                      List the resources that were left out, not only their count
+```
+
+## `dumpall restore`
+
+Restore the resources of a dump (best made with --backup) into the cluster of the current
+context. It selects, decrypts, cleans and orders the resources like 'dumpall render'.
+
+Resources that already exist are not changed (--existing=skip): identical ones are reported
+as unchanged, others as differing. ServiceAccounts are merged (server-side apply, no force),
+like Velero does. --existing=update updates namespaced resources with server-side apply
+(field manager dumpall-restore, conflicts are reported, not forced); cluster-scoped
+resources are kept (CRDs are updated with --update-crds). --existing=fail stops before
+writing anything if a resource exists with other content.
+
+Left out like with render, plus what a controller of the new cluster creates again:
+what k3s deploys (--include-distro-managed), what Flux or Argo CD manage (--include-gitops),
+and what a controller creates from an owner of the dump.
+
+CRDs are created first; the restore waits until they are established.
+--dry-run prints the plan and checks the creates with a server-side dry-run.
+
+```text
+dumpall restore <dump-dir> [flags]
+```
+
+### Command Flags
+
+```text
+      --crd-timeout duration         How long to wait for created CRDs to be established (default 2m0s)
+      --dry-run                      Print the plan, check creates and updates with a server-side dry-run, change nothing
+      --existing string              What to do with resources that already exist: skip (report them), update (server-side apply of namespaced resources, no force), fail (stop before writing if one differs) (default "skip")
+  -h, --help                         help for restore
+      --include-distro-managed       Also restore what the distribution deploys itself (k3s Addons: coredns, metrics-server, local-path, ...; the Helm charts of k3s HelmCharts). Left out by default, the new cluster deploys its own version
+      --include-gitops               Also restore what Flux or Argo CD manage (labels kustomize.toolkit.fluxcd.io/name, helm.toolkit.fluxcd.io/name, annotation argocd.argoproj.io/tracking-id) and the Helm releases of Flux HelmReleases. Left out by default, GitOps applies them again from Git; their Namespaces and CRDs are restored in any case
+      --namespace-mapping strings    Restore namespaces under another name, OLD:NEW (see render --namespace-mapping)
+  -n, --namespaces string            Restore only the resources of these namespaces of the dump (comma-separated, globs); _cluster selects the cluster-scoped resources
+      --sealed-secrets-key strings   Private key(s) of the Sealed Secrets controller (PEM, or the key Secrets as YAML): restore SealedSecrets of the dump as Secrets
+      --strict                       Fail if resources were skipped because they differ
+      --update-crds                  With --existing=update: also update CRDs that differ (an older CRD may drop served versions)
+  -v, --verbose                      List every resource with its action, and the resources that were left out
 ```
 
 ## `dumpall secret`
