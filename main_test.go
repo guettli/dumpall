@@ -377,7 +377,9 @@ func secretObject(fixtureValue string) map[string]any {
 			"namespace":   "default",
 			testAnnotField: map[string]any{
 				"kubectl.kubernetes.io/last-applied-configuration": `{testAPIVersion:"v1",testKindField:"Secret","data":{"password":"` + fixtureValue + `"}}`,
-				"other": "keep-me",
+				"objectset.rio.cattle.io/applied":                  "copy:" + fixtureValue,
+				"kapp.k14s.io/original":                            "copy:" + fixtureValue,
+				"other":                                            "keep-me",
 			},
 		},
 		"data": map[string]any{
