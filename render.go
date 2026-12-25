@@ -27,6 +27,10 @@ type renderOpts struct {
 	namespaces       []string
 	namespaceMapping []string
 	mapping          map[string]string
+	// includeDistro / includeGitOps: --include-distro-managed,
+	// --include-gitops (see ownership).
+	includeDistro bool
+	includeGitOps bool
 	// out receives the YAML stream; nil: stdout (refused if a terminal).
 	out io.Writer
 	// summaryOut receives what was left out; nil: stderr.
@@ -66,8 +70,15 @@ func buildRenderCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&r.namespacesCSV, "namespaces", "n", "", "Render only the resources of these namespaces of the dump (comma-separated, globs); _cluster selects the cluster-scoped resources (CRDs, ClusterRoles, ...). A Namespace object counts as its namespace")
 	cmd.Flags().StringSliceVar(&r.namespaceMapping, "namespace-mapping", nil, "Restore namespaces under another name, OLD:NEW (comma-separated or repeated), like velero restore --namespace-mappings. Changes the namespace of the resources, the Namespace objects, and the namespaces that bindings, PersistentVolumes, webhooks and APIServices refer to; not namespaces inside strings (DNS names in env values or ConfigMaps)")
 	cmd.Flags().BoolVarP(&r.verbose, "verbose", "v", false, "List the resources that were left out, not only their count")
+	addOwnershipFlags(cmd, &r)
 
 	return cmd
+}
+
+// dumpFile is a file of the dump selected for rendering.
+type dumpFile struct {
+	path string
+	data []byte
 }
 
 // renderObject is a resource of the dump with its restore order.
@@ -202,10 +213,12 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 	var (
 		objects  []renderObject
 		warnings []string
+		files    []dumpFile
 	)
 
 	leftOut := make(map[string][]string)
 	dumpNamespaces := map[string]struct{}{}
+	owners := &ownership{includeDistro: r.includeDistro, includeGitOps: r.includeGitOps}
 
 	err := walkDumpFiles(dir, func(p string) error {
 		if filepath.Base(p) == dumpMetaFileName || !strings.HasSuffix(p, ".yaml") {
@@ -230,27 +243,42 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 
 		dumpNamespaces[dumpNamespace(raw)] = struct{}{}
 
-		if !renderSelected(raw, r.namespaces) {
-			return nil
+		// The owners of the whole dump: a selected namespace may hold the
+		// resources of an owner in another one.
+		owners.add(raw)
+
+		if renderSelected(raw, r.namespaces) {
+			files = append(files, dumpFile{path: p, data: b})
 		}
 
-		b, err = decryptForRender(p, b, r.sealedKeys)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	for _, f := range files {
+		b, err := decryptForRender(f.path, f.data, r.sealedKeys)
 		if err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 
 		obj, err := decodeK8sYAML(b)
 		if err != nil {
-			return fmt.Errorf("%s: %w", p, err)
+			return nil, nil, nil, fmt.Errorf("%s: %w", f.path, err)
 		}
 
-		rel, _ := filepath.Rel(dir, p)
+		rel, _ := filepath.Rel(dir, f.path)
 
 		reason := leaveOutReason(obj)
+		if reason == "" {
+			reason = owners.managedReason(obj)
+		}
+
 		if reason != "" {
 			leftOut[reason] = append(leftOut[reason], rel)
 
-			return nil
+			continue
 		}
 
 		if w := restoreWarning(obj); w != "" {
@@ -259,7 +287,7 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 
 		err = checkSealedSecretMapping(obj, r.mapping)
 		if err != nil {
-			return fmt.Errorf("%s: %w", rel, err)
+			return nil, nil, nil, fmt.Errorf("%s: %w", rel, err)
 		}
 
 		cleanForRestore(obj)
@@ -269,11 +297,6 @@ func readRenderObjects(dir string, r renderOpts) ([]renderObject, map[string][]s
 		}
 
 		objects = append(objects, renderObject{obj: obj, tier: restoreTier(obj), key: rel})
-
-		return nil
-	})
-	if err != nil {
-		return nil, nil, nil, err
 	}
 
 	warnings = append(warnings, unmatchedNamespaceWarnings(dumpNamespaces, r)...)
@@ -359,16 +382,16 @@ const (
 )
 
 var tierByGroupKind = map[string]int{
-	"apiextensions.k8s.io/CustomResourceDefinition": tierCRD,
+	gkCRD:                                   tierCRD,
 	gkNamespace:                             tierNamespace,
-	"/ServiceAccount":                       tierNamespacedBase,
+	gkServiceAccount:                        tierNamespacedBase,
 	gkSecret:                                tierNamespacedBase,
-	"/ConfigMap":                            tierNamespacedBase,
+	gkConfigMap:                             tierNamespacedBase,
 	"/ResourceQuota":                        tierNamespacedBase,
 	"/LimitRange":                           tierNamespacedBase,
 	"rbac.authorization.k8s.io/Role":        tierNamespacedConfig,
 	"rbac.authorization.k8s.io/RoleBinding": tierNamespacedConfig,
-	"/PersistentVolumeClaim":                tierNamespacedConfig,
+	gkPVC:                                   tierNamespacedConfig,
 	gkService:                               tierNamespacedConfig,
 	"/Endpoints":                            tierNamespacedConfig,
 	"discovery.k8s.io/EndpointSlice":        tierNamespacedConfig,
@@ -384,6 +407,9 @@ var tierByGroupKind = map[string]int{
 const (
 	gkService          = "/Service"
 	gkPersistentVolume = "/PersistentVolume"
+	gkPVC              = "/PersistentVolumeClaim"
+	gkConfigMap        = "/ConfigMap"
+	gkServiceAccount   = "/ServiceAccount"
 	gkAPIService       = "apiregistration.k8s.io/APIService"
 	gkSecret           = "/Secret"
 	gkPod              = "/Pod"
@@ -451,16 +477,22 @@ func stringMap(m map[string]any, key string) map[string]any {
 // Secrets, CA certificates, Machines, ...) are kept without the owner
 // reference, the controller adopts them again.
 var derivedKinds = map[string]bool{
-	gkPod:                                                true,
-	"apps/ReplicaSet":                                    true,
-	"apps/ControllerRevision":                            true,
-	"/Endpoints":                                         true,
-	"discovery.k8s.io/EndpointSlice":                     true,
-	"cert-manager.io/CertificateRequest":                 true,
-	"acme.cert-manager.io/Order":                         true,
-	"acme.cert-manager.io/Challenge":                     true,
-	"coordination.k8s.io/Lease":                          true,
+	gkPod:                            true,
+	"apps/ReplicaSet":                true,
+	"apps/ControllerRevision":        true,
+	"/Endpoints":                     true,
+	"discovery.k8s.io/EndpointSlice": true,
+	"coordination.k8s.io/Lease":      true,
 	"autoscaling.k8s.io/VerticalPodAutoscalerCheckpoint": true,
+}
+
+// certManagerRequests are the steps of issuing a certificate. With or
+// without owner (a stuck Challenge may be owned by its ClusterIssuer only),
+// cert-manager creates them again for a Certificate that needs it.
+var certManagerRequests = map[string]bool{
+	"cert-manager.io/CertificateRequest": true,
+	"acme.cert-manager.io/Order":         true,
+	"acme.cert-manager.io/Challenge":     true,
 }
 
 // systemObjects are created by the installer or the control plane of a
@@ -496,6 +528,8 @@ func leaveOutReason(obj map[string]any) string {
 		return "created by its controller from the owner (Pod, ReplicaSet, ... with a controlling owner reference)"
 	case gk == gkJob && hasControllerOwnerKind(metadata, "CronJob"):
 		return "Job of a CronJob: the CronJob creates the next one"
+	case certManagerRequests[gk]:
+		return "cert-manager request (CertificateRequest, Order, Challenge): cert-manager requests again from the Certificate"
 	case gk == "coordination.k8s.io/Lease":
 		return "Lease: leader election and node heartbeats, runtime state"
 	case str(labels, "kubernetes.io/bootstrapping") == "rbac-defaults":
@@ -512,7 +546,7 @@ func leaveOutReason(obj map[string]any) string {
 		return "created by the installer or control plane of the cluster (kubeadm, k3s, bootstrap tokens)"
 	case gk == "networking.k8s.io/ServiceCIDR" && name == kubernetesService.Name:
 		return "ServiceCIDR kubernetes: created by the api-server from its flags"
-	case gk == "/ConfigMap" && name == "kube-root-ca.crt":
+	case gk == gkConfigMap && name == "kube-root-ca.crt":
 		return "kube-root-ca.crt: published by the api-server in every namespace"
 	case gk == gkService && objNamespace(obj) == kubernetesService.Namespace && name == kubernetesService.Name:
 		return "Service default/kubernetes: managed by the api-server"
@@ -537,6 +571,8 @@ func runtimeReason(obj map[string]any, gk string) string {
 		return "IPAddress: the allocation of a Service IP, the api-server allocates it again"
 	case gk == "k3s.cattle.io/ETCDSnapshotFile":
 		return "ETCDSnapshotFile: k3s records of etcd snapshots"
+	case gk == "postgresql.cnpg.io/Backup" && status["phase"] != nil:
+		return "CloudNativePG Backup that ran: restored, it would take a new backup (the backups stay in the object store)"
 	case gk == gkJob && jobFinished(status):
 		return "finished Job (Complete or Failed): it would run again"
 	case gk == gkPod && (str(status, "phase") == "Succeeded" || str(status, "phase") == "Failed"):
@@ -621,7 +657,7 @@ func cleanForRestore(obj map[string]any) {
 			delete(obj, "stringData")
 			delete(stringMap(metadata, "annotations"), "kubernetes.io/service-account.uid")
 		}
-	case "/PersistentVolumeClaim":
+	case gkPVC:
 		// The node of the old cluster.
 		delete(stringMap(metadata, "annotations"), "volume.kubernetes.io/selected-node")
 	case gkJob:

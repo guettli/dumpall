@@ -13,10 +13,10 @@ k8s_version=${K8S_VERSION:-1.37.0}
 repo=$(realpath "$(dirname "$0")/..")
 manifests=$repo/scripts/testdata/files/e2e.yaml
 work=$(mktemp -d)
-etcd_pid='' apiserver_pid='' fresh_etcd_pid='' fresh_apiserver_pid=''
+etcd_pid='' apiserver_pid='' fresh_etcd_pid='' fresh_apiserver_pid='' target_etcd_pid='' target_apiserver_pid=''
 cleanup() {
 	# Stop the api-server before etcd, it waits for etcd while shutting down.
-	for pid in "$apiserver_pid" "$fresh_apiserver_pid" "$etcd_pid" "$fresh_etcd_pid"; do
+	for pid in "$apiserver_pid" "$fresh_apiserver_pid" "$target_apiserver_pid" "$etcd_pid" "$fresh_etcd_pid" "$target_etcd_pid"; do
 		[ -z "$pid" ] || { kill "$pid"; wait "$pid"; } 2>/dev/null || true
 	done
 	rm -rf "$work"
@@ -54,9 +54,9 @@ export KUBECONFIG=$work/kubeconfig
 cat >"$KUBECONFIG" <<-YAML
 	apiVersion: v1
 	kind: Config
-	clusters: [{name: e2e, cluster: {server: "https://127.0.0.1:26443", insecure-skip-tls-verify: true}}, {name: fresh, cluster: {server: "https://127.0.0.1:26444", insecure-skip-tls-verify: true}}]
+	clusters: [{name: e2e, cluster: {server: "https://127.0.0.1:26443", insecure-skip-tls-verify: true}}, {name: fresh, cluster: {server: "https://127.0.0.1:26444", insecure-skip-tls-verify: true}}, {name: target, cluster: {server: "https://127.0.0.1:26445", insecure-skip-tls-verify: true}}]
 	users: [{name: admin, user: {token: e2e-token}}, {name: limited, user: {token: e2e-limited-token}}]
-	contexts: [{name: e2e, context: {cluster: e2e, user: admin}}, {name: limited, context: {cluster: e2e, user: limited}}, {name: fresh, context: {cluster: fresh, user: admin}}]
+	contexts: [{name: e2e, context: {cluster: e2e, user: admin}}, {name: limited, context: {cluster: e2e, user: limited}}, {name: fresh, context: {cluster: fresh, user: admin}}, {name: target, context: {cluster: target, user: admin}}]
 	current-context: e2e
 YAML
 kubectl() { "$bin/kubectl" "$@"; }
@@ -555,6 +555,13 @@ kubectl create -f - >/dev/null <<-YAML
 	revision: 1
 	data: {}
 YAML
+# GitOps and the distribution deploy these again: left out by default.
+kubectl create configmap owned-by-flux -n dumpall-e2e --from-literal=a=b --dry-run=client -o yaml |
+	kubectl label --local -f - -o yaml kustomize.toolkit.fluxcd.io/name=apps kustomize.toolkit.fluxcd.io/namespace=flux-system |
+	kubectl create -f - >/dev/null
+kubectl create configmap owned-by-k3s -n dumpall-e2e --from-literal=a=b --dry-run=client -o yaml |
+	kubectl annotate --local -f - -o yaml 'objectset.rio.cattle.io/owner-gvk=k3s.cattle.io/v1, Kind=Addon' |
+	kubectl create -f - >/dev/null
 dumpall --backup --sops-age-recipient "$recipient" -o "$work/restore"
 ! "$work/dumpall" render "$work/restore" >/dev/null 2>"$work/render-nokey.log" || fail "render decrypted without age key"
 grep -q 'sops decrypt' "$work/render-nokey.log" || { cat "$work/render-nokey.log"; fail "render without key: unexpected error"; }
@@ -566,6 +573,11 @@ grep -q '^Rendered [0-9]* resources' "$work/render.log" || { cat "$work/render.l
 grep -q 'created by its controller' "$work/render.log" || { cat "$work/render.log"; fail "render: owned ControllerRevision not counted"; }
 ! grep -q 'name: owned-by-statefulset' "$work/rest.yaml" || fail "render: owned ControllerRevision rendered"
 grep -q 'name: owned-by-controller' "$work/rest.yaml" || fail "render: owned ConfigMap (state) left out"
+! grep -q 'name: owned-by-flux' "$work/rest.yaml" || fail "render: Flux-managed ConfigMap rendered"
+! grep -q 'name: owned-by-k3s' "$work/rest.yaml" || fail "render: k3s-deployed ConfigMap rendered"
+grep -q 'managed by Flux Kustomization flux-system/apps' "$work/render.log" || { cat "$work/render.log"; fail "render: Flux owner not reported"; }
+render --skip-crds --include-gitops --include-distro-managed "$work/restore" 2>/dev/null | grep -q 'name: owned-by-flux' ||
+	fail "render --include-gitops: Flux-managed ConfigMap left out"
 ! grep -q 'ownerReferences' "$work/rest.yaml" || fail "render: ownerReferences left"
 ! grep -q '^kind: CustomResourceDefinition' "$work/rest.yaml" || fail "--skip-crds wrote CRDs"
 [ "$(grep -m1 '^kind: ' "$work/rest.yaml")" = "kind: Namespace" ] || fail "render: Namespaces are not first"
@@ -617,6 +629,57 @@ kubectl --context fresh get clusterrole e2e-core-reader >/dev/null || fail "fres
 # Left out (owned ControllerRevision) and kept without owner (owned ConfigMap) differ on purpose.
 SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" --context fresh diff -s -n dumpall-e2e --skip-name-glob 'owned-by-*' "$work/restore" \
 	>"$work/fresh-diff.log" 2>&1 || { cat "$work/fresh-diff.log"; fail "fresh cluster differs from the backup"; }
+
+echo "--- restore: into an empty cluster, then again"
+"$bin/etcd" --data-dir "$work/target-etcd" \
+	--listen-client-urls http://127.0.0.1:23792 --advertise-client-urls http://127.0.0.1:23792 \
+	--listen-peer-urls http://127.0.0.1:23802 >"$work/target-etcd.log" 2>&1 &
+target_etcd_pid=$!
+"$bin/kube-apiserver" --etcd-servers http://127.0.0.1:23792 \
+	--bind-address 127.0.0.1 --secure-port 26445 --cert-dir "$work/target-certs" \
+	--token-auth-file "$work/tokens.csv" --authorization-mode RBAC \
+	--service-account-issuer https://kubernetes.default.svc \
+	--service-account-key-file "$work/sa.key" --service-account-signing-key-file "$work/sa.key" \
+	--service-cluster-ip-range 10.0.2.0/24 >"$work/target-apiserver.log" 2>&1 &
+target_apiserver_pid=$!
+for _ in $(seq 60); do
+	kubectl --context target get --raw /readyz >/dev/null 2>&1 && break
+	sleep 1
+done
+restore() { SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" --context target restore "$@" "$work/restore"; }
+restore --dry-run >"$work/restore-dry.log" 2>&1 || { cat "$work/restore-dry.log"; fail "restore --dry-run failed"; }
+grep -q '^Dry-run: [0-9]* create' "$work/restore-dry.log" || { cat "$work/restore-dry.log"; fail "restore --dry-run: no plan"; }
+! kubectl --context target get namespace dumpall-e2e >/dev/null 2>&1 || fail "restore --dry-run created a namespace"
+restore >"$work/restore.log" 2>&1 || { cat "$work/restore.log"; fail "restore into an empty cluster failed"; }
+grep -q 'managed by Flux Kustomization flux-system/apps' "$work/restore.log" || { cat "$work/restore.log"; fail "restore: Flux owner not reported"; }
+kubectl --context target get widget -A -o name | grep -q . || fail "restore: custom resource of a restored CRD missing"
+kubectl --context target get clusterrole e2e-core-reader >/dev/null || fail "restore: cluster-scoped resource missing"
+! kubectl --context target get configmap -n dumpall-e2e owned-by-flux >/dev/null 2>&1 || fail "restore: Flux-managed ConfigMap restored"
+kubectl --context target get configmap -n dumpall-e2e app-config -o jsonpath='{.metadata.managedFields[*].manager}' | grep -q dumpall-restore ||
+	fail "restore: field manager is not dumpall-restore"
+SOPS_AGE_KEY_FILE="$work/age.key" "$work/dumpall" --context target diff -s -n dumpall-e2e --skip-name-glob 'owned-by-*' "$work/restore" \
+	>"$work/target-diff.log" 2>&1 || { cat "$work/target-diff.log"; fail "restored cluster differs from the backup"; }
+restore >"$work/restore-again.log" 2>&1 || { cat "$work/restore-again.log"; fail "second restore failed"; }
+grep -Eq '^Restore: [0-9]+ unchanged\.$' "$work/restore-again.log" || { cat "$work/restore-again.log"; fail "second restore changed something"; }
+
+echo "--- restore: existing resources that differ"
+kubectl --context target patch configmap -n dumpall-e2e app-config --type merge -p '{"data":{"changed":"yes"}}' >/dev/null
+kubectl --context target delete configmap -n dumpall-e2e owned-by-controller >/dev/null
+! restore --existing fail >"$work/restore-fail.log" 2>&1 || fail "restore --existing=fail ignored a differing resource"
+! kubectl --context target get configmap -n dumpall-e2e owned-by-controller >/dev/null 2>&1 || fail "restore --existing=fail wrote something"
+restore >"$work/restore-skip.log" 2>&1 || { cat "$work/restore-skip.log"; fail "restore with a differing resource failed"; }
+grep -q 'skipped, differs.*app-config: data' "$work/restore-skip.log" || { cat "$work/restore-skip.log"; fail "restore: differing resource not reported"; }
+kubectl --context target get configmap -n dumpall-e2e owned-by-controller >/dev/null || fail "restore: missing resource not created"
+[ "$(kubectl --context target get configmap -n dumpall-e2e app-config -o jsonpath='{.data.changed}')" = yes ] || fail "restore: changed an existing resource"
+! restore --strict >/dev/null 2>&1 || fail "restore --strict ignored a differing resource"
+restore --existing update >"$work/restore-update.log" 2>&1 || { cat "$work/restore-update.log"; fail "restore --existing=update failed"; }
+grep -q 'update .*app-config: still differs, fields of other field managers: data.changed' "$work/restore-update.log" ||
+	{ cat "$work/restore-update.log"; fail "restore --existing=update: field of another manager not reported"; }
+# A field another manager changed is a conflict: reported, not forced.
+kubectl --context target patch configmap -n dumpall-e2e app-config --type merge -p '{"data":{"greeting":"changed"}}' >/dev/null
+! restore --existing update >"$work/restore-conflict.log" 2>&1 || fail "restore --existing=update forced a conflict"
+grep -q 'error .*app-config: .*conflict' "$work/restore-conflict.log" || { cat "$work/restore-conflict.log"; fail "restore: conflict not reported"; }
+[ "$(kubectl --context target get configmap -n dumpall-e2e app-config -o jsonpath='{.data.greeting}')" = changed ] || fail "restore: conflict was forced"
 
 echo "--- render: a dump without --backup applies to another cluster (raw, it has uid and resourceVersion)"
 grep -q "^  uid: " "$work/default/dumpall-e2e/ConfigMap/app-config.yaml" || fail "test setup: the default dump has no uid"
